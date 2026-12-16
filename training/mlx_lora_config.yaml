@@ -1,0 +1,22 @@
+# Qwen3-4B 4-bit QLoRA via MLX-LM (Phase 3). Run:
+#   mlx_lm lora --model Qwen/Qwen3-4B-Instruct-2507 --train --config training/mlx_lora_config.yaml
+model: "Qwen/Qwen3-4B-Instruct-2507"
+train: true
+data: "data/mlx_sft"          # prepared chat-format dataset (photo_ir+intent -> vision/critique/edit_ops)
+iters: 600
+batch_size: 1
+batch_per_device: 1
+grad_accumulation_steps: 16   # effective batch 16 on Apple Silicon UMA
+optimizer: "adamw"
+learning_rate: 1e-5
+lr_scheduler: "cosine"
+warmup_steps: 20
+mask_prompt: true             # loss only on <vision>/<critique>/<edit_ops> completion
+val_batches: 10
+save_every: 100
+seed: 42
+lora_parameters:
+  rank: 16
+  scale: 2.0                  # alpha/rank = 32/16, per mlx-lm convention
+  dropout: 0.05
+  keys: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]  # all-linear (verify keys against installed mlx-lm version at train time)

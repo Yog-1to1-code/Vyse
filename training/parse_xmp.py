@@ -1,0 +1,58 @@
+"""Parse Lightroom / Darktable .xmp sidecars -> Vyse edit ops.
+
+Lightroom slider keys (crs: namespace, values are strings in XML):
+  Exposure2012 (EV), Highlights2012/Shadows2012/Whites2012/Blacks2012 (-100..100),
+  Temperature/Tint (Kelvin/tint -> approximated into oklab_wb deltas),
+  HueAdjustment*/SaturationAdjustment*/LightnessAdjustment* per colour family,
+  VignetteAmount/PostCropVignetteAmount.
+Darktable `darktable:iop` exif blobs are ignored in Phase 2 v1 (documented gap).
+"""
+from __future__ import annotations
+
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+CRS = "{http://ns.adobe.com/camera-raw-settings/1.0/}"
+
+
+def _f(el, name):
+    v = el.get(CRS + name)
+    return float(v) if v not in (None, "") else None
+
+
+def parse_xmp_file(path) -> list[dict]:
+    tree = ET.parse(path)
+    root = tree.getroot()
+    # sliders may live on any rdf:Description element
+    descs = [e for e in root.iter() if e.tag.endswith("Description")]
+    slider_el = next((e for e in descs if _f(e, "Exposure2012") is not None or _f(e, "Shadows2012") is not None), descs[0] if descs else root)
+    ops: list[dict] = []
+    ev = _f(slider_el, "Exposure2012")
+    if ev:
+        ops.append({"op": "exposure", "scope": "global", "ev": max(-3.0, min(3.0, ev))})
+    curve = {k: (_f(slider_el, f"{k}2012") or 0.0) / 100.0
+             for k in ("Highlights", "Shadows", "Whites", "Blacks")}
+    if any(abs(v) > 0.01 for v in curve.values()):
+        ops.append({"op": "tone_curve", "scope": "global", **{k.lower(): max(-1, min(1, v)) for k, v in curve.items()}})
+    temp, tint = _f(slider_el, "Temperature"), _f(slider_el, "Tint")
+    if temp is not None or tint is not None:
+        # Kelvin 6500 neutral; ~30000K per Oklab-b unit (matches telemetry heuristic)
+        db = -(6500.0 - (temp or 6500.0)) / 30000.0
+        da = (tint or 0.0) / 5000.0
+        if abs(db) > 0.005 or abs(da) > 0.005:
+            ops.append({"op": "oklab_wb", "scope": "global",
+                        "delta_a": max(-0.3, min(0.3, da)), "delta_b": max(-0.3, min(0.3, db))})
+    vig = _f(slider_el, "VignetteAmount") or _f(slider_el, "PostCropVignetteAmount")
+    if vig:
+        ops.append({"op": "vignette", "scope": "global", "amount": max(-1, min(1, vig / 100.0))})
+    return ops
+
+
+def find_sidecars(root_dir) -> list[Path]:
+    return sorted(Path(root_dir).rglob("*.xmp"))
+
+
+if __name__ == "__main__":
+    import json, sys
+    for p in sys.argv[1:]:
+        print(p, json.dumps(parse_xmp_file(p)))
