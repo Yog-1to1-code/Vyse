@@ -1,0 +1,184 @@
+"""All 7 parametric operations in linear-sRGB float32 / Oklab float32.
+
+Images flow through ops as linear sRGB float32 HxWx3, values may exceed
+[0,1] mid-chain (no banding, no premature clipping); only export clips.
+Every op takes the image + a validated EditOp and returns a new array.
+Global ops ignore scope masks except where the op is inherently local
+(local_dodge_burn, clarity_grain, oklab_wb and hsl_shift honour scope).
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from vyse_engine.masks import gaussian_blur, resolve_mask
+from vyse_eye.oklab import linear_srgb_to_oklab, oklab_to_linear_srgb
+from vyse_mind.schema import EditOp
+
+
+def _blend_masked(full: np.ndarray, edited: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    m = mask[..., None].astype(np.float32)
+    return ((1.0 - m) * full + m * edited).astype(np.float32)
+
+
+# 1 ---------------------------------------------------------------- exposure
+def op_exposure(img: np.ndarray, op: EditOp) -> np.ndarray:
+    gain = float(2.0 ** op.ev)
+    if op.scope == "global":
+        return (img * gain).astype(np.float32)
+    mask = resolve_mask(op.scope, img, feather_px=op.feather_px)
+    return _blend_masked(img, img * gain, mask)
+
+
+# 2 -------------------------------------------------------------- tone_curve
+def _tone_lut_delta(L: np.ndarray, op: EditOp) -> np.ndarray:
+    """Additive Oklab-L delta from zone weights (Gaussian bumps + endpoints)."""
+    def bump(centre, width):
+        return np.exp(-((L - centre) ** 2) / (2 * width ** 2))
+    # Semantics: every parameter is signed lift(+)/darken(-) for its zone.
+    delta = (
+        0.22 * op.shadows * bump(0.22, 0.16)
+        + 0.22 * op.highlights * bump(0.78, 0.16)
+        + 0.12 * op.whites * (L ** 4)
+        + 0.12 * op.blacks * ((1.0 - L) ** 4)
+    )
+    return delta.astype(np.float32)
+
+
+def op_tone_curve(img: np.ndarray, op: EditOp) -> np.ndarray:
+    lab = linear_srgb_to_oklab(img)
+    L = lab[..., 0]
+    new_L = np.clip(L + _tone_lut_delta(L, op), 0.0, 1.0)
+    # Preserve chroma ratio where possible (avoid hue rotation), capped.
+    ratio = np.where(L > 1e-4, new_L / np.maximum(L, 1e-4), 1.0)
+    ratio = np.clip(ratio, 0.5, 2.0).astype(np.float32)
+    out = lab.copy()
+    out[..., 0] = new_L
+    out[..., 1] *= ratio; out[..., 2] *= ratio
+    edited = oklab_to_linear_srgb(out)
+    if op.scope == "global":
+        return edited
+    return _blend_masked(img, edited, resolve_mask(op.scope, img, op.feather_px))
+
+
+# 3 ---------------------------------------------------------------- oklab_wb
+def op_oklab_wb(img: np.ndarray, op: EditOp) -> np.ndarray:
+    lab = linear_srgb_to_oklab(img)
+    shifted = lab.copy()
+    shifted[..., 1] += np.float32(op.delta_a)
+    shifted[..., 2] += np.float32(op.delta_b)
+    edited = oklab_to_linear_srgb(shifted)
+    if op.scope == "global":
+        return edited
+    return _blend_masked(img, edited, resolve_mask(op.scope, img, op.feather_px))
+
+
+# 4 --------------------------------------------------------------- hsl_shift
+def _rgb_to_hsl(rgb: np.ndarray):
+    """Vectorised RGB->HSL on gamma-encoded float values. Returns H(deg),S,L."""
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    mx, mn = rgb.max(axis=-1), rgb.min(axis=-1)
+    L = (mx + mn) / 2.0
+    d = mx - mn
+    S = np.where(d == 0, 0.0, d / np.maximum(1.0 - np.abs(2 * L - 1), 1e-9))
+    S = np.clip(S, 0.0, 1.0)
+    H = np.zeros_like(L)
+    nz = d > 0
+    idx = (mx == r) & nz; H[idx] = (60.0 * (((g - b) / np.maximum(d, 1e-9)) % 6.0))[idx]
+    idx = (mx == g) & nz; H[idx] = (60.0 * (((b - r) / np.maximum(d, 1e-9)) + 2.0))[idx]
+    idx = (mx == b) & nz; H[idx] = (60.0 * (((r - g) / np.maximum(d, 1e-9)) + 4.0))[idx]
+    return H, S, L
+
+
+def _hsl_to_rgb(H, S, L):
+    C = (1.0 - np.abs(2 * L - 1)) * S
+    X = C * (1.0 - np.abs((H / 60.0) % 2.0 - 1.0))
+    m = L - C / 2.0
+    rgb = np.zeros(H.shape + (3,), np.float32)
+    seg = (H // 60.0).astype(int) % 6
+    table = [(C, X, 0), (X, C, 0), (0, C, X), (0, X, C), (X, 0, C), (C, 0, X)]
+    for i, (rr, gg, bb) in enumerate(table):
+        sel = seg == i
+        rgb[..., 0][sel] = rr[sel]; rgb[..., 1][sel] = gg[sel]; rgb[..., 2][sel] = bb[sel]
+    return (rgb + m[..., None]).astype(np.float32)
+
+
+def op_hsl_shift(img: np.ndarray, op: EditOp) -> np.ndarray:
+    from vyse_eye.oklab import linear_to_srgb, srgb_to_linear
+
+    gamma = linear_to_srgb(np.clip(img, 0.0, None))  # HSL defined on display values
+    H, S, L = _rgb_to_hsl(gamma)
+    diff = np.abs(((H - op.hue_center + 180.0) % 360.0) - 180.0)
+    w = np.exp(-(diff ** 2) / (2 * 60.0 ** 2)).astype(np.float32)  # 60deg falloff
+    H2 = (H + w * op.delta_h) % 360.0
+    S2 = np.clip(S * (1.0 + w * op.delta_s) + w * op.delta_s * 0.0, 0.0, 1.0)
+    # delta_s >0 boosts saturation multiplicatively; also allow via lerp toward colourful:
+    L2 = np.clip(L + w * op.delta_l * 0.5, 0.0, 1.0)
+    edited_gamma = _hsl_to_rgb(H2.astype(np.float32), S2.astype(np.float32), L2.astype(np.float32))
+    edited = srgb_to_linear(np.clip(edited_gamma, 0.0, 1.0))
+    if op.scope == "global":
+        return edited
+    return _blend_masked(img, edited, resolve_mask(op.scope, img, op.feather_px))
+
+
+# 5 -------------------------------------------------------- local_dodge_burn
+def op_local_dodge_burn(img: np.ndarray, op: EditOp) -> np.ndarray:
+    mask = resolve_mask(op.scope, img, feather_px=op.feather_px)
+    gain = float(2.0 ** op.ev)
+    factor = (1.0 + mask * (gain - 1.0))[..., None].astype(np.float32)
+    return (img * factor).astype(np.float32)
+
+
+# 6 ------------------------------------------------------------ clarity_grain
+def op_clarity_grain(img: np.ndarray, op: EditOp) -> np.ndarray:
+    lab = linear_srgb_to_oklab(img)
+    L = lab[..., 0]
+    h_min = min(img.shape[:2])
+    sigma = max(1.0, h_min / 200.0)
+    blur = gaussian_blur(L, sigma)
+    new_L = L + np.float32(op.micro_contrast) * (L - blur)
+    if op.grain_sigma > 0:
+        rng = np.random.default_rng(int(op.grain_seed))
+        # Grain stronger in shadows (film-like), deterministic per seed.
+        strength = np.float32(op.grain_sigma) * (1.0 - 0.5 * np.clip(new_L, 0, 1))
+        new_L = new_L + rng.standard_normal(L.shape).astype(np.float32) * strength
+    out = lab.copy(); out[..., 0] = np.clip(new_L, 0.0, 1.0)
+    edited = oklab_to_linear_srgb(out)
+    if op.scope == "global":
+        return edited
+    return _blend_masked(img, edited, resolve_mask(op.scope, img, op.feather_px))
+
+
+# 7 ---------------------------------------------------------------- vignette
+def op_vignette(img: np.ndarray, op: EditOp) -> np.ndarray:
+    h, w = img.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    # Elliptical distance honours roundness (1=circular in aspect-corrected space)
+    dx = (xx - cx) / max(w / 2.0, 1.0)
+    dy = (yy - cy) / max(h / 2.0, 1.0)
+    dist = np.sqrt(np.clip((dx * dx + dy * dy) * (0.5 + 0.5 * op.roundness), 0, None)).astype(np.float32)
+    # falloff: 0 inside midpoint radius, smoothstep to 1 at corners
+    t = np.clip((dist - op.midpoint) / max(1.0 - op.midpoint, 1e-6), 0.0, 1.0)
+    falloff = (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+    factor = (1.0 + np.float32(op.amount) * falloff)[..., None]
+    return (img * factor).astype(np.float32)
+
+
+OPS = {
+    "exposure": op_exposure,
+    "tone_curve": op_tone_curve,
+    "oklab_wb": op_oklab_wb,
+    "hsl_shift": op_hsl_shift,
+    "local_dodge_burn": op_local_dodge_burn,
+    "clarity_grain": op_clarity_grain,
+    "vignette": op_vignette,
+}
+
+
+def apply_op(img: np.ndarray, op: EditOp) -> np.ndarray:
+    if op.op not in OPS:
+        raise ValueError(f"unknown op {op.op!r}")
+    return OPS[op.op](np.asarray(img, dtype=np.float32), op).astype(np.float32)
+
+
+__all__ = ["OPS", "apply_op"] + [f"op_{n}" for n in OPS]
