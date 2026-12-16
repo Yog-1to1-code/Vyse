@@ -32,6 +32,12 @@ SUPPORTED = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp",
              ".dng", ".arw", ".cr2", ".cr3", ".nef", ".rw2", ".orf"}
 
 MANUAL_NOTES = {
+    "IMG_20261120_103628794.jpg": (
+        "Visual ground truth: auditorium talk photo (stored sideways, EXIF to be honoured) - "
+        "bright projection screen with QR codes dominates, speaker at podium bottom, audience "
+        "heads foreground right. Skin: speaker face/forearms only; screen is a giant bright "
+        "rectangle (not a distraction to burn blindly)."
+    ),
     "20261209_102427.jpg": (
         "Visual ground truth: deliberate backlit SILHOUETTE of a person in a stone fort window. "
         "Skin is essentially absent (camera sees the dark back of head/shoulders); the bright "
@@ -102,10 +108,35 @@ def peak_rss_mb() -> float:
 
 def run_cli(args: list[str], timeout: int = 900) -> dict:
     t = time.perf_counter()
-    proc = subprocess.run([sys.executable, "-m", "vyse_cli", *args],
-                          capture_output=True, text=True, timeout=timeout)
+    cmd = [sys.executable, "-m", "vyse_cli", *args]
+    if sys.platform == "darwin":
+        cmd = ["/usr/bin/time", "-l", *cmd]  # peak RSS for the subprocess benchmark
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    peak_mb = None
+    m = __import__("re").search(r"maximum resident set size\s+(\d+)", proc.stderr)
+    if m:
+        peak_mb = round(int(m.group(1)) / 1048576, 1)
     return {"args": args, "returncode": proc.returncode, "stdout": proc.stdout[-4000:],
-            "stderr": proc.stderr[-4000:], "ms": round((time.perf_counter() - t) * 1000, 1)}
+            "stderr": proc.stderr[-4000:], "ms": round((time.perf_counter() - t) * 1000, 1),
+            "peak_rss_mb": peak_mb}
+
+
+_TOK = None
+_TOK_TRIED = False
+
+
+def _real_token_count(text: str):
+    """Exact Qwen3 BPE count from the LOCAL cache only (no downloads in audit)."""
+    global _TOK, _TOK_TRIED
+    if not _TOK_TRIED:
+        _TOK_TRIED = True
+        try:
+            from huggingface_hub import hf_hub_download
+            from tokenizers import Tokenizer
+            _TOK = Tokenizer.from_file(hf_hub_download("Qwen/Qwen3-4B", "tokenizer.json", local_files_only=True))
+        except Exception:
+            _TOK = None
+    return len(_TOK.encode(text).ids) if _TOK is not None else None
 
 
 def make_comparison(before_path: Path, after_path: Path, out_path: Path, max_h: int = 900):
@@ -155,7 +186,11 @@ def audit_photo(path: Path, run: Path) -> dict:
             "char4_tokens": ir.approx_tokens(),
             "within_650_whitespace": len(ir.text.split()) <= 650,
             "within_650_char4": ir.approx_tokens() <= 650,
+            "real_qwen_tokens": _real_token_count(ir.text),
+            "format": "v2" if ir.text.startswith("IR2") else "v1",
         }
+        rec["layer_method"] = ir.layer_method
+        rec["depth_separation"] = ir.depth_separation
         (run / "photo_ir" / f"{stem}.txt").write_text(ir.text)
         t = ir.telemetry
         rec["telemetry"] = {
@@ -168,6 +203,7 @@ def audit_photo(path: Path, run: Path) -> dict:
             "skin_pct": round(t.skin_pct, 3),
             "skin_mean_lab": list(t.skin_mean_lab) if t.skin_mean_lab else None,
             "key_light": t.key_light,
+            "region_wb": t.region_wb,
         }
         rec["layers"] = [layer_dict(l) for l in ir.layers]
         br, bc = ir.grid.find_brightest_cell()
@@ -293,6 +329,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", required=True)
     ap.add_argument("--run-dir", default="phase1_test_runs/run_01")
+    ap.add_argument("--mode", choices=["phase1", "phase2"], default="phase1")
     args = ap.parse_args()
     src = Path(args.input).expanduser().resolve()
     run = Path(args.run_dir).resolve() if Path(args.run_dir).is_absolute() else (Path.cwd() / args.run_dir)
@@ -340,27 +377,54 @@ def main():
     results = {"input_dir": str(src), "run_dir": str(run), "files_seen": [p.name for p in files],
                "unsupported_or_failed_ingestion": unsupported, "input_untouched": untouched,
                "bugs_fixed_during_audit": BUGS_FIXED, "exports": exports, "photos": records}
+    results["mode"] = args.mode
     (run / "results.json").write_text(json.dumps(results, indent=2, default=str))
-    write_log(run, results)
+    write_log(run, results, mode=args.mode)
     print(f"\nWrote {run}/results.json and RESULTS_LOG.md; input_untouched={untouched}")
     for r in records:
         print(f"{r['file']}: {r['status']} eye={r.get('eye_ms')}ms engine={r.get('engine_ms')}ms "
               f"critic={r.get('critic_ms')}ms penalty={r.get('critic_auto', {}).get('penalty')}")
 
 
-def write_log(run: Path, res: dict):
-    lines = ["# Phase 1 Real-Photo Audit — run_01", "",
+def _comparison_section(res: dict) -> list:
+    base_path = Path.cwd() / "phase1_test_runs" / "run_01" / "results.json"
+    if not base_path.exists():
+        return ["", "## Phase 1 vs Phase 2 Comparison", "", "(baseline run_01/results.json not found)"]
+    base = {p["file"]: p for p in json.loads(base_path.read_text())["photos"]}
+    lines = ["", "## Phase 1 (run_01) vs Phase 2 (run_02) Comparison", "",
+             "| Photo | Eye ms P1→P2 | Engine ms P1→P2 | Critic ms P1→P2 | auto CLI ms P1→P2 (peak MB P2) | Tokens P1(char4)→P2(real) | Skin% P1→P2 | body% P1→P2 | sky% P1→P2 |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    def lay(rec, name):
+        m = {l["name"]: l for l in rec.get("layers", [])}
+        return m.get(name, {}).get("coverage_pct")
+    for r in res["photos"]:
+        b = base.get(r["file"])
+        if not b:
+            lines.append(f"| {r['file']} | — (new in P2) | {r.get('engine_ms')} | {r.get('critic_ms')} | {r.get('auto_cli', {}).get('ms')} ({r.get('auto_cli', {}).get('peak_rss_mb')}MB) | →{r.get('photo_ir', {}).get('real_qwen_tokens')} | →{r.get('telemetry', {}).get('skin_pct')} | →{lay(r, 'subject_body') and round(lay(r, 'subject_body'),1)} | →{lay(r, 'sky') and round(lay(r, 'sky'),1)} |")
+            continue
+        lines.append(
+            f"| {r['file']} | {b.get('eye_ms')}→{r.get('eye_ms')} | {b.get('engine_ms')}→{r.get('engine_ms')} | "
+            f"{b.get('critic_ms')}→{r.get('critic_ms')} | {b.get('auto_cli', {}).get('ms')}→{r.get('auto_cli', {}).get('ms')} ({r.get('auto_cli', {}).get('peak_rss_mb')}MB) | "
+            f"{b.get('photo_ir', {}).get('char4_tokens')}→{r.get('photo_ir', {}).get('real_qwen_tokens')} | "
+            f"{b.get('telemetry', {}).get('skin_pct')}→{r.get('telemetry', {}).get('skin_pct')} | "
+            f"{lay(b, 'subject_body') and round(lay(b, 'subject_body'),1)}→{lay(r, 'subject_body') and round(lay(r, 'subject_body'),1)} | "
+            f"{lay(b, 'sky') and round(lay(b, 'sky'),1)}→{lay(r, 'sky') and round(lay(r, 'sky'),1)} |")
+    return lines
+
+
+def write_log(run: Path, res: dict, mode: str = "phase1"):
+    lines = [f"# {'Phase 2' if mode == 'phase2' else 'Phase 1'} Real-Photo Audit — {run.name}", "",
              f"- Input: `{res['input_dir']}`  |  Input untouched (sha256): **{res['input_untouched']}**",
              f"- Files seen: {res['files_seen']}",
              f"- Unsupported/failed ingestion: {res['unsupported_or_failed_ingestion'] or 'none (all files attempted)'}",
              "", "## Overall Summary", "",
-             "| Image | Resolution (displayed) / format | Eye ms | Engine ms (all-7 stress) | Critic ms | Photo-IR ws-tok / char4 | Critic penalty (auto) | Status |",
+             "| Image | Resolution (displayed) / format | Eye ms | Engine ms (all-7 stress) | Critic ms | Photo-IR ws-tok / char4 / REAL | Critic penalty (auto) | Status |",
              "|---|---|---|---|---|---|---|---|"]
     for r in res["photos"]:
         wh = r.get("image_wh", ["?", "?"])
         fmt = r.get("metadata", {}).get("pil_format", "?")
         lines.append(f"| {r['file']} | {wh[0]}x{wh[1]} {fmt} | {r.get('eye_ms')} | {r.get('engine_ms')} | {r.get('critic_ms')} | "
-                     f"{r.get('photo_ir', {}).get('whitespace_tokens')} / {r.get('photo_ir', {}).get('char4_tokens')} | "
+                     f"{r.get('photo_ir', {}).get('whitespace_tokens')} / {r.get('photo_ir', {}).get('char4_tokens')} / {r.get('photo_ir', {}).get('real_qwen_tokens')} | "
                      f"{r.get('critic_auto', {}).get('penalty')} | **{r['status']}** |")
     lines += ["", "## Per-Photo Breakdown", ""]
     for r in res["photos"]:
@@ -395,6 +459,8 @@ def write_log(run: Path, res: dict):
             lines.append("- **Anomalies:**")
             lines += [f"  - {a}" for a in r["anomalies"]]
         lines.append("")
+    if mode == "phase2":
+        lines += _comparison_section(res)
     lines += ["## Exports", "", "```json", json.dumps(res["exports"], indent=2), "```", "",
               "## Bugs Fixed During This Audit", ""]
     lines += [f"{i+1}. {b}" for i, b in enumerate(res["bugs_fixed_during_audit"])]
