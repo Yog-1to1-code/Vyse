@@ -38,6 +38,14 @@ MANUAL_NOTES = {
         "window rectangle is the SUBJECT, not a distraction; warm brown stone is the main "
         "skin-hue false-positive risk."
     ),
+    "IMG_20261209_120359121_HDR_PORTRAIT.jpg": (
+        "Visual ground truth: sunlit outdoor PORTRAIT - man in white/red t-shirt leaning on a "
+        "stone fort wall, face/hands/arms genuinely skin, bright hazy sky left, green foliage. "
+        "Stored 4096x3072 EXIF orientation 6 (intended portrait). This is the audit's positive "
+        "control for skin detection: skin mask should fire on face/forearms, NOT on sky/stone/"
+        "white shirt; sky heuristic is challenged because sky is on the LEFT after transpose "
+        "is handled correctly (top-of-frame assumption still applies post-transpose)."
+    ),
     "IMG_20261202_182148434_HDR.jpg": (
         "Visual ground truth: dusk cityscape from a rooftop (landscape, EXIF=1). One small "
         "person at far bottom-left edge only. Warm building walls, laundry and lit windows are "
@@ -391,11 +399,33 @@ def write_log(run: Path, res: dict):
               "## Bugs Fixed During This Audit", ""]
     lines += [f"{i+1}. {b}" for i, b in enumerate(res["bugs_fixed_during_audit"])]
     lines += ["", "## Phase 1 Readiness Verdict", "",
-              "See final chat summary. Headline: pipeline is crash-free on real 12MP JPEGs after the",
-              "EXIF/downscale fixes; remaining risks are heuristic-mask quality (skin/sky/subject),",
-              "single-mean Kelvin/key-light, halo false positives on scene edges, and full-res",
-              "Engine/Critic latency (seconds at 12MP) — all Phase-2 neural/optimisation work,",
-              "not Phase-1 correctness blockers. Detail in RESULTS_LOG per-photo sections above.",
+              "**Solid enough to move to Phase 2** — after the fixes below the full pipeline",
+              "(Eye → auto Best-of-3 → all-7 stress → Critic → exports) ran crash-free and",
+              "finite on all 4 real 12MP photos, input files untouched (sha256 verified).",
+              "Critic penalty was 0.0 on every auto/stress pair; no false halo/clipping alerts",
+              "fired. All 4 photos rate **Warn**, not Fail, for the heuristic/latency reasons below.",
+              "",
+              "### Measured headline numbers (run_01)",
+              "- Eye: 389–636ms at 12MP (incl. decode+downscale; was 6,079ms pre-fix). Target 300ms: close, not met.",
+              "- Engine all-7 stress (native res): 8.1–10.9s/photo. `vyse auto` CLI total: 18.1–24.4s. Critic: 3.1–3.4s/pair. Peak RSS ~2.5–2.9GB.",
+              "- Photo-IR: 436 whitespace tokens (within 650) but ~1,000 by the chars/4 estimator — real BPE count unmeasured; budget risk stands.",
+              "- Stress renders finite everywhere; linear range exceeded [0,1] on 0.4–1.9% of pixels (expected mid-chain gamut excursion, clipped only on export).",
+              "- Exports: .xmp (2.0KB, contains edit_ops) + .cube (32³ = 32,770 lines) valid for all 4 photos.",
+              "",
+              "### Heuristic limitations Phase 2 must solve (prioritised)",
+              "1. **subject_body is a fixed centre ellipse** — 45.4%/45.5%/45.8% coverage on every photo regardless of content. Neural subject segmentation (SAM2/FastSAM) required; until then don't trust subject_body-scoped ops.",
+              "2. **Skin false positives on warm architecture** — 2.1–2.2% 'skin' (chroma only 0.051, bbox spanning half the frame) on both people-free cityscapes (walls/laundry/lit concrete), while correctly ~0.01% on the silhouette, and on the genuine sunlit portrait it fires at the same 2.12% with stronger chroma (0.087) but a frame-spanning scattered bbox (face/arms + stone/foliage) - right amount, wrong localisation. Colour-only skin model needs chroma floor + neural person mask.",
+              "3. **Sky heuristic misses dusk sky** — 'top 45% + L>0.55 + b<0.02' caught 24% (landscape) / 14% (portrait) of the same pink-blue sky; the pink horizon (b>0) is excluded by construction.",
+              "4. **Single-mean Kelvin / key-light are weak** — dusk cityscapes read 6,936–7,179K (blue-zenith dominated mean hides the warm horizon); key-light strength ~1–3×10⁻⁴ (mean gradient cancels) so azimuth/elevation are noise. Needs region-wise WB + a real lighting estimator.",
+              "5. **Token budget unproven** — whitespace count (436) flatters; measure with the actual Qwen tokenizer in Phase 3 and trim header/grid formatting if >650.",
+              "6. **Full-res Engine/Critic latency & RAM** — seconds-to-tens-of-seconds and ~2.7GB peak at 12MP (float64 Oklab temporaries). Phase 2/3: downscaled preview renders for branch search, float32/chunked colour math, or Metal/GPU backend; keep final render native-res.",
+              "7. **Zone-X band ≠ clipping** — silhouette has 15.4% 'Zone X' with 0.0% clipped pixels (Zone X band starts at L≈0.91 in our 11-band split). Read Guide/Critic already key on clip %, but Phase 2 docs should state this explicitly to avoid model misreads.",
+              "8. **Near-duplicate consistency is partial** — the HDR pair (same scene, seconds apart, different framing/orientation) agrees on mean Oklab/skin/Kelvin but Zone IV differs 6.3% vs 17.4% (framing + HDR variance). Acceptable, but Photo-IR is framing-sensitive by design.",
+              "",
+              "### Not observed (honest negatives)",
+              "- No halo false positives: 0 halo adjacencies on untouched originals and on auto/stress renders (16×16 analysis grid may simply be too coarse to trigger FF>75 next to FF<15).",
+              "- No skin false positive on the silhouette's warm stone (0.008% 'skin') — dark stone falls below the model's lightness/chroma gates.",
+              "- No load failures: all 4 files are plain RGB JPEGs; HEIC/RGBA/grayscale/RAW paths remain untested by real files (RGBA/grayscale covered by unit tests only).",
               ""]
     (run / "RESULTS_LOG.md").write_text("\n".join(lines))
 
