@@ -32,13 +32,47 @@ class PhotoIR:
         return max(1, len(self.text) // 4)
 
 
-def compile_photo_ir(srgb: np.ndarray) -> PhotoIR:
-    oklab = linear_srgb_to_oklab(srgb_to_linear(srgb))
+ANALYSIS_MAX_DIM = 1024
+
+
+def _downscale_for_analysis(srgb: np.ndarray, max_dim: int) -> np.ndarray:
+    """Area-average downscale for Eye only (Engine stays native-res).
+
+    A 16x16 grid + global telemetry need ~64px/cell, not 12MP; full-res
+    float64 Oklab cost ~6s/frame on audit photos vs the <300ms target.
+    Foveal zoom (grid_encoder.zoom_cell) intentionally stays native-res."""
+    h, w = srgb.shape[:2]
+    if max(h, w) <= max_dim:
+        return srgb
+    scale = max_dim / max(h, w)
+    nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+    try:
+        import cv2
+        return cv2.resize(srgb, (nw, nh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    except Exception:
+        from PIL import Image
+        return (np.asarray(Image.fromarray((np.clip(srgb, 0, 1) * 255).astype(np.uint8)).resize((nw, nh), Image.BOX)).astype(np.float32) / 255.0)
+
+
+def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM) -> PhotoIR:
+    h0, w0 = srgb.shape[:2]
+    work = _downscale_for_analysis(srgb, analysis_max_dim)
+    oklab = linear_srgb_to_oklab(srgb_to_linear(work))
     telemetry = compute_telemetry(oklab)
     grid = encode_from_oklab(oklab)
-    # semantic_layers reloads from array (cheap, deterministic)
-    layers = semantic_layers(srgb)
-    h, w = srgb.shape[:2]
+    layers = semantic_layers(work, oklab=oklab)
+    h, w = work.shape[:2]
+    if (w, h) != (w0, h0):
+        # Layer bboxes were measured at analysis res; report them in original-image coords.
+        from dataclasses import replace as _replace
+        scaled = []
+        for lay in layers:
+            if lay.bbox is not None:
+                x0, y0, x1, y1 = lay.bbox
+                lay = _replace(lay, bbox=(round(x0 * w0 / w), round(y0 * h0 / h),
+                                         round(x1 * w0 / w), round(y1 * h0 / h)))
+            scaled.append(lay)
+        layers = scaled
     br, bc = grid.find_brightest_cell()
     dark_idx = int(np.argmin(grid.cells[..., 0]))
     dr, dc = divmod(dark_idx, grid.cols)
@@ -46,7 +80,7 @@ def compile_photo_ir(srgb: np.ndarray) -> PhotoIR:
         "PHOTO-IR v1 (Oklab perceptual telemetry; grid cols A-P rows 1-16; "
         "cell=LLAABBFF: LL 00-99 lightness, AA 50=neutral red-green, "
         "BB 50=neutral yellow-blue, FF texture energy)",
-        f"Image: {w}x{h}",
+        f"Image: {w0}x{h0}" + (f" (analysis {w}x{h})" if (w, h) != (w0, h0) else ""),
         "== Global telemetry ==",
         telemetry.to_text(),
         "== Semantic layers ==",
@@ -61,7 +95,7 @@ def compile_photo_ir(srgb: np.ndarray) -> PhotoIR:
         lines.append(f"r{r+1:<2} " + " ".join(
             f"{int(v[0]):02d}{int(v[1]):02d}{int(v[2]):02d}{int(v[3]):02d}" for v in grid.cells[r]))
     text = "\n".join(lines)
-    return PhotoIR(w, h, telemetry, grid, layers, text)
+    return PhotoIR(w0, h0, telemetry, grid, layers, text)
 
 
 def encode_image(path_or_array) -> str:

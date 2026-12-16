@@ -36,17 +36,21 @@ def load_srgb_float32(source) -> np.ndarray:
         return np.clip(arr.astype(np.float32), 0.0, 1.0)
     # PIL images and paths
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError as exc:  # pragma: no cover
         raise ImportError("Pillow required to load images") from exc
     if hasattr(source, "convert"):  # PIL Image
-        img = source.convert("RGB")
+        img = ImageOps.exif_transpose(source).convert("RGB")
         return (np.asarray(img).astype(np.float32) / 255.0).astype(np.float32)
     path = Path(source)
     if path.suffix.lower() in RAW_EXTENSIONS:
         return load_raw_srgb_float32(path)
     with Image.open(path) as img:
-        return (np.asarray(img.convert("RGB")).astype(np.float32) / 255.0).astype(np.float32)
+        # exif_transpose honours EXIF orientation (phone photos are commonly
+        # stored sideways with orientation 6/8; ignoring it fed sideways
+        # frames into Eye/Engine in the Phase-1 real-photo audit).
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        return (np.asarray(img).astype(np.float32) / 255.0).astype(np.float32)
 
 
 def load_raw_srgb_float32(path) -> np.ndarray:

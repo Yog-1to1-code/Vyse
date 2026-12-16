@@ -103,12 +103,17 @@ def fallback_masks(oklab: np.ndarray) -> dict[str, np.ndarray]:
     }
 
 
-def semantic_layers(image) -> list[LayerSummary]:
-    """Full layer summary list for Photo-IR (neural if available, else fallback)."""
+def semantic_layers(image, oklab: np.ndarray | None = None) -> list[LayerSummary]:
+    """Full layer summary list for Photo-IR (neural if available, else fallback).
+
+    Pass a precomputed ``oklab`` (same resolution as ``image``) to avoid a
+    second full-frame sRGB->linear->Oklab conversion (audit fix: Eye was
+    converting the frame twice)."""
     from vyse_eye.image_io import load_srgb_float32
 
     srgb = load_srgb_float32(image)
-    oklab = linear_srgb_to_oklab(srgb_to_linear(srgb))
+    if oklab is None:
+        oklab = linear_srgb_to_oklab(srgb_to_linear(srgb))
     neural = _try_neural_masks(oklab, srgb)
     if neural is not None:  # pragma: no cover - future path
         masks, ranks, method = neural
