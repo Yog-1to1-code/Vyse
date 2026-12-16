@@ -5,11 +5,11 @@ Convention everywhere in Vyse:
   * linear sRGB float32                  -- inside the engine's math
 RAW files (.dng/.arw/.cr2/.nef/.rw2/.orf) go through rawpy when installed;
 without it a clear ImportError is raised (never a silent fake decode).
+EXIF orientation is honoured via PIL.ImageOps.exif_transpose (Phase-1 audit fix).
 """
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Union
 
 import numpy as np
 
@@ -17,12 +17,7 @@ RAW_EXTENSIONS = {".dng", ".arw", ".cr2", ".cr3", ".nef", ".rw2", ".orf", ".pef"
 
 
 def load_srgb_float32(source) -> np.ndarray:
-    """Load an image path/bytes/PIL image/ndarray -> gamma sRGB float32 HxWx3 in [0,1].
-
-    ndarray input: uint8 assumed sRGB-encoded; float assumed gamma sRGB in [0,1]
-    (pass ``assume_linear=True`` via load_linear_float32 instead for linear data).
-    Grayscale/RGBA inputs are normalised to RGB (alpha dropped, gray replicated).
-    """
+    """Load a path/PIL image/ndarray -> gamma sRGB float32 HxWx3 in [0,1]."""
     if isinstance(source, np.ndarray):
         arr = source
         if arr.ndim == 2:
@@ -34,7 +29,6 @@ def load_srgb_float32(source) -> np.ndarray:
         if arr.dtype == np.uint16:
             return (arr.astype(np.float32) / 65535.0).astype(np.float32)
         return np.clip(arr.astype(np.float32), 0.0, 1.0)
-    # PIL images and paths
     try:
         from PIL import Image, ImageOps
     except ImportError as exc:  # pragma: no cover
@@ -46,15 +40,12 @@ def load_srgb_float32(source) -> np.ndarray:
     if path.suffix.lower() in RAW_EXTENSIONS:
         return load_raw_srgb_float32(path)
     with Image.open(path) as img:
-        # exif_transpose honours EXIF orientation (phone photos are commonly
-        # stored sideways with orientation 6/8; ignoring it fed sideways
-        # frames into Eye/Engine in the Phase-1 real-photo audit).
         img = ImageOps.exif_transpose(img).convert("RGB")
         return (np.asarray(img).astype(np.float32) / 255.0).astype(np.float32)
 
 
 def load_raw_srgb_float32(path) -> np.ndarray:
-    """Decode RAW via rawpy -> linear float, tone-mapped to sRGB gamma float32."""
+    """Decode RAW via rawpy -> gamma sRGB float32 (16-bit postprocess, normalised)."""
     try:
         import rawpy
     except ImportError as exc:
@@ -62,18 +53,59 @@ def load_raw_srgb_float32(path) -> np.ndarray:
             "rawpy is required for RAW files: pip install 'vyse[raw]' (needs libraw)"
         ) from exc
     with rawpy.imread(str(path)) as raw:
-        # postprocess gives 8/16-bit sRGB; for Phase 1 we normalise to float32 gamma.
         rgb = raw.postprocess(
             output_bps=16, no_auto_bright=True, use_camera_wb=True, gamma=(2.222, 4.5)
         )
     return (rgb.astype(np.float32) / 65535.0).astype(np.float32)
 
 
-def load_linear_float32(source) -> np.ndarray:
-    """Gamma -> linear float32 [0,1] (values may exceed 1 later during edits)."""
-    from vyse_eye.oklab import srgb_to_linear
+def load_uint8_srgb(source) -> np.ndarray:
+    """Decode any supported source -> uint8 HxWx3 gamma sRGB (lightweight handle)."""
+    if isinstance(source, np.ndarray):
+        arr = source
+        if arr.ndim == 2:
+            arr = np.stack([arr] * 3, axis=-1)
+        if arr.shape[-1] == 4:
+            arr = arr[..., :3]
+        if arr.dtype == np.uint8:
+            return arr
+        if arr.dtype == np.uint16:
+            return (arr / 257).astype(np.uint8)
+        return (np.clip(arr, 0, 1) * 255 + 0.5).astype(np.uint8)
+    from PIL import Image, ImageOps
+    if hasattr(source, "convert"):
+        return np.asarray(ImageOps.exif_transpose(source).convert("RGB"))
+    path = Path(source)
+    if path.suffix.lower() in RAW_EXTENSIONS:
+        return (load_raw_srgb_float32(path) * 255 + 0.5).astype(np.uint8)
+    with Image.open(path) as img:
+        return np.asarray(ImageOps.exif_transpose(img).convert("RGB"))
 
-    return srgb_to_linear(load_srgb_float32(source))
+
+def load_linear_float32(source) -> np.ndarray:
+    """Gamma -> linear float32 [0,1]. uint8-decodable sources use the exact LUT fast
+    path (strict float32; avoids a pow() over the full 12MP frame)."""
+    from vyse_eye.oklab import srgb_to_linear
+    if isinstance(source, np.ndarray) and source.dtype == np.float32:
+        return srgb_to_linear(source)
+    lut = srgb_to_linear(np.arange(256, dtype=np.float32) / 255.0)
+    return lut[load_uint8_srgb(source)].astype(np.float32)
+
+
+def downscale_area(arr: np.ndarray, max_dim: int) -> np.ndarray:
+    """Area-average downscale of an HxWx3 float array to max_dim (no-op if smaller)."""
+    h, w = arr.shape[:2]
+    if max(h, w) <= max_dim:
+        return arr
+    nw = max(1, int(w * max_dim / max(h, w)))
+    nh = max(1, int(h * max_dim / max(h, w)))
+    try:
+        import cv2
+        return cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    except Exception:
+        from PIL import Image
+        im = Image.fromarray((np.clip(arr, 0, 1) * 255).astype(np.uint8)).resize((nw, nh), Image.BOX)
+        return (np.asarray(im).astype(np.float32) / 255.0)
 
 
 def save_srgb_float32(img_srgb: np.ndarray, path) -> str:
@@ -92,5 +124,7 @@ __all__ = [
     "load_srgb_float32",
     "load_raw_srgb_float32",
     "load_linear_float32",
+    "load_uint8_srgb",
+    "downscale_area",
     "save_srgb_float32",
 ]

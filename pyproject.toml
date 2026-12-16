@@ -17,6 +17,8 @@ dependencies = [
 
 [project.optional-dependencies]
 raw = ["rawpy>=0.18"]
+neural = ["torch>=2.2", "transformers>=4.40", "tokenizers>=0.19"]
+training = ["torch>=2.2", "transformers>=4.40", "peft>=0.11", "trl>=0.12", "bitsandbytes>=0.43", "datasets>=2.19", "accelerate>=0.30", "huggingface_hub>=0.23"]
 test = ["pytest>=8"]
 mlx = ["mlx-lm>=0.19"]
 # Heavy perception models (Depth Anything V2 / SAM2) are intentionally NOT

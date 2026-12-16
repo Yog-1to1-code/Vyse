@@ -11,9 +11,9 @@ import numpy as np
 
 from vyse_eye.grid_encoder import GridEncoding, cell_ref, encode_from_oklab
 from vyse_eye.image_io import load_srgb_float32
-from vyse_eye.layers import LayerSummary, semantic_layers
+from vyse_eye.layers import LayerSummary, analyze_layers
 from vyse_eye.oklab import linear_srgb_to_oklab, srgb_to_linear
-from vyse_eye.telemetry import Telemetry, compute_telemetry
+from vyse_eye.telemetry import Telemetry, compute_region_wb, compute_telemetry, estimate_key_light
 
 
 @dataclass
@@ -24,6 +24,8 @@ class PhotoIR:
     grid: GridEncoding
     layers: list[LayerSummary]
     text: str
+    depth_separation: float | None = None
+    layer_method: str = "heuristic_fallback"
 
     def __str__(self) -> str:
         return self.text
@@ -60,7 +62,22 @@ def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM)
     oklab = linear_srgb_to_oklab(srgb_to_linear(work))
     telemetry = compute_telemetry(oklab)
     grid = encode_from_oklab(oklab)
-    layers = semantic_layers(work, oklab=oklab)
+    analysis = analyze_layers(work, oklab)
+    layers = analysis.summaries
+    # Phase-2 telemetry enrichments: region WB, depth-aware key light, neural skin stats.
+    telemetry.region_wb = {
+        "subject_skin": compute_region_wb(oklab, {"subject_skin": analysis.masks["subject_skin"]})["subject_skin"],
+        "subject_body": compute_region_wb(oklab, {"subject_body": analysis.masks["subject_body"]})["subject_body"],
+        "sky": compute_region_wb(oklab, {"sky": analysis.masks["sky"]})["sky"],
+        "background": compute_region_wb(oklab, {"background": analysis.masks["background"]})["background"],
+    }
+    telemetry.key_light = estimate_key_light(
+        oklab, depth=analysis.depth_rank_map, mask=analysis.masks.get("subject_body"))
+    if analysis.method != "heuristic_fallback":
+        skin_mask = analysis.masks["subject_skin"]
+        telemetry.skin_pct = float(skin_mask.mean() * 100.0)
+        telemetry.skin_mean_lab = (tuple(float(v) for v in oklab[skin_mask].mean(axis=0))  # type: ignore[assignment]
+                                   if skin_mask.any() else None)
     h, w = work.shape[:2]
     if (w, h) != (w0, h0):
         # Layer bboxes were measured at analysis res; report them in original-image coords.
@@ -85,6 +102,8 @@ def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM)
         telemetry.to_text(),
         "== Semantic layers ==",
         *[l.to_text() for l in layers],
+        (f"Depth: subject-vs-background separation={analysis.depth_separation:.3f} (rank 0=near..1=far) [{analysis.method}]"
+         if analysis.depth_separation is not None else f"Depth unavailable [{analysis.method}]"),
         "== Extremes ==",
         f"Brightest cell {cell_ref(br, bc)} token={grid.token(br, bc)}",
         f"Darkest cell {cell_ref(dr, dc)} token={grid.token(dr, dc)}",
@@ -95,7 +114,8 @@ def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM)
         lines.append(f"r{r+1:<2} " + " ".join(
             f"{int(v[0]):02d}{int(v[1]):02d}{int(v[2]):02d}{int(v[3]):02d}" for v in grid.cells[r]))
     text = "\n".join(lines)
-    return PhotoIR(w0, h0, telemetry, grid, layers, text)
+    return PhotoIR(w0, h0, telemetry, grid, layers, text,
+                   depth_separation=analysis.depth_separation, layer_method=analysis.method)
 
 
 def encode_image(path_or_array) -> str:

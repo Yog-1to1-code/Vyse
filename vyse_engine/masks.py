@@ -55,10 +55,12 @@ def resolve_mask(scope: str, linear_rgb: np.ndarray, feather_px: float = 32.0) -
             r0, c0 = parse_cell_ref(ref); r1, c1 = r0, c0
         mask = cell_rect_mask((h, w), min(r0, r1), min(c0, c1), max(r0, r1), max(c0, c1))
     else:
-        from vyse_eye.layers import resolve_named_mask
-        from vyse_eye.oklab import linear_srgb_to_oklab
+        from vyse_eye.layers import get_masks_for_scope
 
-        mask = resolve_named_mask(scope, linear_srgb_to_oklab(linear_rgb))
+        masks = get_masks_for_scope(linear_rgb)
+        if scope not in masks:
+            raise KeyError(f"unknown mask scope {scope!r}; available: {sorted(masks)}")
+        mask = masks[scope].astype(np.float32)
     blurred = gaussian_blur(mask, sigma=max(feather_px / 2.0, 0.0))
     return np.clip(blurred, 0.0, 1.0).astype(np.float32)
 

@@ -42,6 +42,7 @@ class Telemetry:
     skin_pct: float  # % pixels passing skin colour model
     skin_mean_lab: tuple[float, float, float] | None = None
     key_light: dict = field(default_factory=dict)
+    region_wb: dict = field(default_factory=dict)
 
     def to_text(self) -> str:
         z = " ".join(f"{n}:{p:.1f}%" for n, p in zip(ZONE_NAMES, self.zone_pct))
@@ -59,16 +60,57 @@ class Telemetry:
             lines.append(f"Skin Oklab mean: L={s[0]:.3f} a={s[1]:+.3f} b={s[2]:+.3f}")
         if self.key_light:
             k = self.key_light
-            lines.append(
-                f"Key light (from L gradient): azimuth={k['azimuth_deg']:.0f}deg "
-                f"elevation={k['elevation_deg']:.0f}deg strength={k['strength']:.3f}"
-            )
+            if k.get("mode") == "diffuse/ambiguous" or k.get("azimuth_deg") is None:
+                lines.append(f"Key light: diffuse/ambiguous (confidence={k.get('confidence', 0):.2f}, strength={k.get('strength', 0):.4f})")
+            else:
+                lines.append(
+                    f"Key light ({k.get('mode', 'directional')}, conf={k.get('confidence', 1.0):.2f}): "
+                    f"azimuth={k['azimuth_deg']:.0f}deg elevation={k['elevation_deg']:.0f}deg "
+                    f"strength={k['strength']:.4f}"
+                )
+        for name in ("subject_skin", "subject_body", "sky", "background"):
+            r = (self.region_wb or {}).get(name)
+            if r and r.get("present"):
+                m = r["mean_lab"]
+                lines.append(f"{name} WB: ~{r['est_kelvin']}K Oklab=({m[0]:.3f},{m[1]:+.3f},{m[2]:+.3f}) cover={r['coverage_pct']}%")
         return "\n".join(lines)
+
+
+def estimate_key_light(oklab: np.ndarray, depth: np.ndarray | None = None,
+                       mask: np.ndarray | None = None) -> dict:
+    """Depth-weighted subject-gradient lighting estimate (Phase 2).
+
+    Uses luminance gradients over ``mask`` (subject/person if available),
+    weighted down where depth is locally non-planar (depth gradient large =
+    unreliable shading cue). Reports ``mode='diffuse/ambiguous'`` when the
+    gradient field is incoherent instead of emitting noisy angles.
+    """
+    L = oklab[..., 0].astype(np.float32)
+    gy, gx = np.gradient(L)
+    w = np.ones_like(L)
+    if depth is not None:
+        d = depth.astype(np.float32)
+        dgy, dgx = np.gradient(d)
+        dmag = np.sqrt(dgx * dgx + dgy * dgy)
+        w = 1.0 / (1.0 + 20.0 * dmag)  # planar surfaces weigh most
+    if mask is not None and mask.any():
+        w = w * mask.astype(np.float32)
+    wsum = float(w.sum()) + 1e-9
+    sx = float((gx * w).sum() / wsum); sy = float((gy * w).sum() / wsum)
+    mean_abs = float((np.sqrt(gx * gx + gy * gy) * w).sum() / wsum)
+    coherence = float(np.hypot(sx, sy) / (mean_abs + 1e-9))  # 0..1 directional consistency
+    if coherence < 0.15 or mean_abs < 1e-4:
+        return {"mode": "diffuse/ambiguous", "azimuth_deg": None, "elevation_deg": None,
+                "strength": mean_abs, "confidence": round(coherence, 3)}
+    azimuth = float(np.degrees(np.arctan2(-sy, -sx)) % 360.0)
+    elevation = float(np.clip(np.degrees(np.arctan2(mean_abs, np.hypot(sx, sy) + 1e-9)) * 0.5, 0, 90))
+    return {"mode": "directional", "azimuth_deg": azimuth, "elevation_deg": elevation,
+            "strength": mean_abs, "confidence": round(coherence, 3)}
 
 
 def _key_light(oklab: np.ndarray) -> dict:
     """Dominant luminance-gradient direction as a crude key-light estimate."""
-    L = oklab[..., 0].astype(np.float64)
+    L = oklab[..., 0].astype(np.float32)
     gy, gx = np.gradient(L)
     mx, my = float(np.abs(gx).mean()), float(np.abs(gy).mean())
     # Brighter side opposite the falling gradient: light comes *from* bright side.
@@ -79,10 +121,29 @@ def _key_light(oklab: np.ndarray) -> dict:
     return {"azimuth_deg": azimuth, "elevation_deg": min(elevation, 90.0), "strength": horiz}
 
 
+def kelvin_from_b(b_mean: float) -> float:
+    return float(np.clip(6500.0 - b_mean * 30000.0, 1800.0, 10000.0))
+
+
+def compute_region_wb(oklab: np.ndarray, masks: dict) -> dict:
+    """Per-region Oklab mean + Kelvin estimate (subject vs sky vs background)."""
+    out = {}
+    for name, mask in masks.items():
+        if mask is None or not np.asarray(mask).any():
+            out[name] = {"present": False}
+            continue
+        m = np.asarray(mask, dtype=bool)
+        mean = tuple(float(v) for v in oklab[m].mean(axis=0))
+        out[name] = {"present": True, "mean_lab": [round(v, 4) for v in mean],
+                     "est_kelvin": round(kelvin_from_b(mean[2])),
+                     "coverage_pct": round(float(m.mean() * 100.0), 2)}
+    return out
+
+
 def compute_telemetry(oklab: np.ndarray) -> Telemetry:
-    L = oklab[..., 0].astype(np.float64)
+    L = oklab[..., 0].astype(np.float32)
     zone_idx = np.clip((L * 11.0).astype(int), 0, 10)
-    counts = np.bincount(zone_idx.ravel(), minlength=11).astype(np.float64)
+    counts = np.bincount(zone_idx.ravel(), minlength=11).astype(np.float32)
     zone_pct = counts / max(counts.sum(), 1.0) * 100.0
     mean_lab = tuple(float(v) for v in oklab.reshape(-1, 3).mean(axis=0))
     skin = skin_mask_oklab(oklab)
@@ -105,4 +166,5 @@ def compute_telemetry(oklab: np.ndarray) -> Telemetry:
     )
 
 
-__all__ = ["ZONE_NAMES", "Telemetry", "compute_telemetry", "skin_mask_oklab"]
+__all__ = ["ZONE_NAMES", "Telemetry", "compute_telemetry", "skin_mask_oklab",
+           "kelvin_from_b", "compute_region_wb", "estimate_key_light"]

@@ -36,7 +36,7 @@ def _cell_reduce(arr: np.ndarray, rows: int, cols: int) -> np.ndarray:
     """Mean-reduce HxW (or HxWxC) array into rows x cols cells (edge cells smaller)."""
     h, w = arr.shape[:2]
     out_shape = (rows, cols) + arr.shape[2:]
-    out = np.zeros(out_shape, dtype=np.float64)
+    out = np.zeros(out_shape, dtype=np.float32)
     for r in range(rows):
         y0, y1 = int(r * h / rows), max(int((r + 1) * h / rows), int(r * h / rows) + 1)
         for c in range(cols):
