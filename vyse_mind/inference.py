@@ -32,15 +32,47 @@ def generate(photo_ir: str, intent: str = "[AUTO]", *, backend: str = "auto",
              adapter_path: str | None = None, max_tokens: int = 1024) -> EditPlan:
     """Generate + parse a plan via a locally installed backend.
 
-    backend='auto' tries MLX-LM, then llama-cpp-python. Neither installed ->
-    RuntimeError with install instructions (training is Phase 3; see training/)."""
+    backend='auto' tries PEFT adapter (if adapter_path given), MLX-LM, then
+    llama.cpp GGUF. PEFT path loads our Colab/Kaggle-trained HF LoRA adapter
+    (transformers+peft; CUDA/MPS/CPU). GGUF path expects a merged conversion
+    (see notebooks/03). No backend -> RuntimeError (never fake output)."""
     messages = build_prompt(photo_ir, intent)
     text = _run_backend(messages, backend, adapter_path, max_tokens)
     return parse_mind_response(text)
 
 
+def generate_peft(photo_ir: str, intent: str = "[AUTO]", *, adapter_path: str,
+                  base_model: str = MODEL_ID, max_tokens: int = 1024) -> EditPlan:
+    """Load a trained HF PEFT LoRA adapter (from Colab/Kaggle) and generate a plan."""
+    messages = build_prompt(photo_ir, intent)
+    return parse_mind_response(_run_peft(messages, adapter_path, base_model, max_tokens))
+
+
+def _run_peft(messages, adapter_path, base_model, max_tokens) -> str:
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(base_model)
+    dtype = torch.float16 if torch.backends.mps.is_available() else torch.float32
+    device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+    base = AutoModelForCausalLM.from_pretrained(base_model, torch_dtype=dtype)
+    model = PeftModel.from_pretrained(base, adapter_path).to(device).eval()
+    ids = tok.apply_chat_template(messages, return_tensors="pt", add_generation_prompt=True).to(device)
+    with torch.no_grad():
+        out = model.generate(ids, max_new_tokens=max_tokens, do_sample=True, temperature=0.2,
+                             pad_token_id=tok.eos_token_id)
+    return tok.decode(out[0][ids.shape[1]:], skip_special_tokens=True)
+
+
 def _run_backend(messages, backend, adapter_path, max_tokens) -> str:
     errors = []
+    if backend in ("auto", "peft") and adapter_path:
+        try:
+            return _run_peft(messages, adapter_path, MODEL_ID, max_tokens)
+        except Exception as exc:
+            errors.append(f"peft: {exc}")
+            if backend == "peft":
+                raise
     if backend in ("auto", "mlx"):
         try:
             from mlx_lm import load, generate as mlx_generate
@@ -71,4 +103,4 @@ def _run_backend(messages, backend, adapter_path, max_tokens) -> str:
     )
 
 
-__all__ = ["MODEL_ID", "read_guide", "build_prompt", "generate"]
+__all__ = ["MODEL_ID", "read_guide", "build_prompt", "generate", "generate_peft"]

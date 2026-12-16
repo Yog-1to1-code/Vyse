@@ -1,0 +1,104 @@
+"""Compile parsed FiveK/XMP records into chat-formatted SFT JSONL.
+
+Input : --root with images + .xmp sidecars (training/parse_fivek.py logic),
+        optional --traces teacher JSONL ({image, vision, critique}) from
+        training/distill_critiques.py.
+Output: JSONL, one record per photo:
+  {image, intent, edit_ops,
+   messages: [system=Read Guide, user="Intent: …\\n\\n<Photo-IR v2>", assistant="<vision>…<critique>…<edit_ops>…"],
+   prompt, completion}   # text fields for TRL completion_only_loss trainers
+50/50 [AUTO] intent dropout is seeded (--seed) via parse_fivek.build_dataset.
+Without teacher traces a *templated* grounded trace is synthesised from the
+ops/telemetry (marked source="template") so the pipeline runs end-to-end;
+run distill_critiques.py first for real teacher traces.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+from pathlib import Path
+
+from training.parse_fivek import build_dataset as _build_records
+
+READ_GUIDE = Path(__file__).resolve().parents[1] / "vyse_mind" / "read_guide.md"
+
+
+def _template_trace(rec: dict) -> tuple[str, str]:
+    ops = rec.get("edit_ops") or []
+    kinds = ", ".join(sorted({o["op"] for o in ops})) or "no-op"
+    vision = f"Execute the expert edit plan ({kinds}) faithfully: protect highlights, keep skin natural, preserve the photographer's intent."
+    critique = f"Expert reference edit uses: {json.dumps(ops)}"
+    return vision, critique
+
+
+def to_chat_record(rec: dict, traces: dict, guide_text: str) -> dict:
+    ops = rec["edit_ops"]
+    trace = traces.get(rec.get("image") or "")
+    if trace:
+        vision, critique, source = trace["vision"], trace["critique"], "teacher"
+    else:
+        vision, critique = _template_trace(rec)
+        source = "template"
+    from vyse_mind.schema import EditPlan
+    assistant = EditPlan(vision=vision, critique=critique,
+                         edit_ops=[__import__("vyse_mind.schema", fromlist=["EditOp"]).EditOp(**o) for o in ops]).to_xml()
+    user = f"Intent: {rec['intent']}\n\n{rec.get('photo_ir', '')}"
+    return {
+        "image": rec.get("image"), "intent": rec["intent"], "edit_ops": ops, "trace_source": source,
+        "messages": [
+            {"role": "system", "content": guide_text},
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": assistant},
+        ],
+        "prompt": f"{guide_text}\n\n{user}\n",
+        "completion": assistant,
+    }
+
+
+def load_traces(path: str | None) -> dict:
+    if not path:
+        return {}
+    out = {}
+    for line in Path(path).read_text().splitlines():
+        if line.strip():
+            r = json.loads(line)
+            out[r["image"]] = r
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--traces", default=None, help="teacher traces JSONL from distill_critiques.py")
+    ap.add_argument("--dropout", type=float, default=0.5)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--val-frac", type=float, default=0.05)
+    args = ap.parse_args()
+    guide = READ_GUIDE.read_text()
+    traces = load_traces(args.traces)
+    records = _build_records(Path(args.root), dropout=args.dropout, seed=args.seed, with_photo_ir=True)
+    if args.limit:
+        records = records[: args.limit]
+    chat = [to_chat_record(r, traces, guide) for r in records]
+    rng = random.Random(args.seed)
+    rng.shuffle(chat)
+    n_val = int(len(chat) * args.val_frac)
+    out = Path(args.out); out.parent.mkdir(parents=True, exist_ok=True)
+    val_path = out.with_name(out.stem + "_val" + out.suffix)
+    with out.open("w") as fh:
+        for r in chat[n_val:]:
+            fh.write(json.dumps(r) + "\n")
+    with val_path.open("w") as fh:
+        for r in chat[:n_val]:
+            fh.write(json.dumps(r) + "\n")
+    n_auto = sum(r["intent"] == "[AUTO]" for r in chat)
+    n_teacher = sum(r["trace_source"] == "teacher" for r in chat)
+    print(f"wrote {len(chat) - n_val} train -> {out}, {n_val} val -> {val_path} "
+          f"([AUTO]={n_auto}, teacher_traces={n_teacher}, templates={len(chat) - n_teacher})")
+
+
+if __name__ == "__main__":
+    main()

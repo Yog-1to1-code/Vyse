@@ -1,0 +1,149 @@
+"""GRPO closed-loop RL: Vyse-Engine + Vyse-Critic as the verifiable reward.
+
+Reward per completion (deterministic, no learned RM):
+  invalid plan            -> -1.0
+  valid plan              -> 0.4 * physics_score          (1 - min(penalty,1))
+                           + 0.3 * separation_score     (critic sep_after, capped /0.5)
+                           + 0.3 * target_alignment     (1 - L1(mean Lab render, target render)/2,
+                                                          or sep-based fallback when no target ops)
+Rendering/scoring at 512px preview for speed. TRL GRPOTrainer calls
+`reward_function(prompts, completions, completion_ids/…, **extra)`; ours also
+accepts plain completion strings for the smoke test.
+
+--smoke-test: tiny synthetic photo + dummy completions (one valid, one broken
+JSON) -> rewards must be finite with valid > invalid. No GPU/downloads needed
+(trl/peft imported lazily only for the real run).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+
+BASE_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
+PREVIEW = 512
+
+
+def _render_preview(linear_img: np.ndarray, ops) -> np.ndarray:
+    from vyse_engine.renderer import apply_ops
+    return apply_ops(linear_img, ops)
+
+
+def reward_for_ops(ops, before_linear: np.ndarray, target_ops=None) -> float:
+    from vyse_critic.physics import analyze_images
+    from vyse_mind.schema import EditOp
+    try:
+        parsed = [o if isinstance(o, EditOp) else EditOp(**o) for o in (ops or [])]
+    except Exception:
+        return -1.0
+    rendered = _render_preview(before_linear, parsed)
+    if not np.isfinite(rendered).all():
+        return -1.0
+    rep = analyze_images(before_linear, rendered)
+    physics = 1.0 - min(rep.penalty, 1.0)
+    separation = float(np.clip(rep.separation_after / 0.5, 0.0, 1.0))
+    if target_ops:
+        from vyse_eye.oklab import linear_srgb_to_oklab
+        target = _render_preview(before_linear, [o if hasattr(o, "op") else EditOp(**o) for o in target_ops])
+        a = linear_srgb_to_oklab(np.clip(rendered, 0, None)).reshape(-1, 3).mean(axis=0)
+        b = linear_srgb_to_oklab(np.clip(target, 0, None)).reshape(-1, 3).mean(axis=0)
+        align = float(np.clip(1.0 - np.abs(a - b).sum() / 2.0, 0.0, 1.0))
+    else:
+        align = separation
+    return float(0.4 * physics + 0.3 * separation + 0.3 * align - 0.5 * rep.penalty)
+
+
+def compute_rewards(completions, image_paths=None, before_linears=None, target_ops_list=None, **_kw) -> list[float]:
+    """TRL-compatible reward entry point. Resolves preview images per sample."""
+    from vyse_eye.image_io import downscale_area, load_linear_float32
+    from vyse_mind.schema import parse_mind_response
+    out = []
+    for i, comp in enumerate(completions):
+        try:
+            plan = parse_mind_response(comp if isinstance(comp, str) else str(comp))
+        except Exception:
+            out.append(-1.0)
+            continue
+        if before_linears is not None:
+            before = before_linears[i]
+        elif image_paths is not None and image_paths[i]:
+            before = downscale_area(load_linear_float32(str(image_paths[i])), PREVIEW)
+        else:
+            out.append(-1.0)
+            continue
+        target = target_ops_list[i] if target_ops_list else None
+        out.append(reward_for_ops(plan.edit_ops, before, target))
+    return out
+
+
+def smoke_test() -> dict:
+    from vyse_eye.image_io import downscale_area
+    img = np.zeros((64, 64, 3), np.float32)
+    img[:, :] = [0.30, 0.40, 0.62]
+    img[20:44, 20:44] = [0.80, 0.52, 0.32]
+    from vyse_eye.oklab import srgb_to_linear
+    before = downscale_area(srgb_to_linear(img), PREVIEW)
+    good = ('<vision>lift shadows</vision><critique>dark</critique>'
+            '<edit_ops>[{"op":"exposure","ev":0.2},{"op":"tone_curve","shadows":0.2}]</edit_ops>')
+    bad = '<vision>x</vision><critique>y</critique><edit_ops>not json</edit_ops>'
+    rewards = compute_rewards([good, bad], before_linears=[before, before])
+    assert all(np.isfinite(rewards)) and rewards[0] > rewards[1], rewards
+    return {"rewards": [round(r, 4) for r in rewards], "smoke": "PASS"}
+
+
+def train(args) -> None:
+    import torch
+    from datasets import load_dataset
+    from peft import LoraConfig, PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from trl import GRPOConfig, GRPOTrainer
+
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    tok = AutoTokenizer.from_pretrained(BASE_MODEL)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                             bnb_4bit_compute_dtype=torch.bfloat16 if use_bf16 else torch.float16,
+                             bnb_4bit_use_double_quant=True)
+    model = AutoModelForCausalLM.from_pretrained(BASE_MODEL, quantization_config=bnb, device_map="auto")
+    if args.adapter:
+        model = PeftModel.from_pretrained(model, args.adapter, is_trainable=True)
+    peft_cfg = None
+    if not args.adapter:
+        peft_cfg = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none",
+                              task_type="CAUSAL_LM", target_modules="all-linear")
+    ds = load_dataset("json", data_files=args.data)["train"]
+    # GRPO prompts: use build_dataset 'prompt' column; image/target columns ride along as extra kwargs if present.
+    cfg = GRPOConfig(output_dir=args.out, per_device_train_batch_size=4, gradient_accumulation_steps=8,
+                     num_generations=args.num_generations, max_completion_length=384,
+                     learning_rate=1e-5, bf16=use_bf16, fp16=not use_bf16,
+                     gradient_checkpointing=True, optim="paged_adamw_8bit", report_to=[], seed=args.seed,
+                     save_steps=100, logging_steps=5)
+    trainer = GRPOTrainer(model=model, args=cfg, train_dataset=ds, reward_funcs=[compute_rewards],
+                          peft_config=peft_cfg, processing_class=tok)
+    trainer.train()
+    trainer.save_model(args.out)
+    print(f"saved GRPO adapter -> {args.out}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default=None)
+    ap.add_argument("--adapter", default=None, help="SFT adapter dir (default: fresh LoRA)")
+    ap.add_argument("--out", default="out/grpo")
+    ap.add_argument("--num-generations", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--smoke-test", action="store_true")
+    args = ap.parse_args()
+    if args.smoke_test:
+        print(json.dumps(smoke_test(), indent=2))
+        return
+    if not args.data:
+        ap.error("--data required (or use --smoke-test)")
+    train(args)
+
+
+if __name__ == "__main__":
+    main()

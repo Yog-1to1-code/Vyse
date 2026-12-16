@@ -28,7 +28,10 @@ def test_zoom_cell():
 
 def test_photo_ir_text_and_telemetry():
     ir = encode_image_ir(synthetic())
-    assert "PHOTO-IR" in ir.text and "16x16 grid" in ir.text
+    assert ir.text.startswith("IR2 ")  # v2 packed format (real Qwen tokens <650)
+    from vyse_eye.grid_encoder import unpack_grid_cells
+    packed = "\n".join(ir.text.splitlines()[-16:])
+    assert (unpack_grid_cells(packed) == ir.grid.cells).all()  # lossless grid round-trip
     assert ir.approx_tokens() < 1500  # generous bound; grid dominates
     assert float(ir.telemetry.zone_pct.sum()) == np.float32(100.0) or abs(float(ir.telemetry.zone_pct.sum()) - 100.0) < 0.01
     assert ir.telemetry.highlight_clip_pct > 0  # white block clips

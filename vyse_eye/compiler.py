@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from vyse_eye.grid_encoder import GridEncoding, cell_ref, encode_from_oklab
+from vyse_eye.grid_encoder import GridEncoding, cell_ref, encode_from_oklab, pack_grid_cells, pack_values
 from vyse_eye.image_io import load_srgb_float32
 from vyse_eye.layers import LayerSummary, analyze_layers
 from vyse_eye.oklab import linear_srgb_to_oklab, srgb_to_linear
@@ -56,7 +56,51 @@ def _downscale_for_analysis(srgb: np.ndarray, max_dim: int) -> np.ndarray:
         return (np.asarray(Image.fromarray((np.clip(srgb, 0, 1) * 255).astype(np.uint8)).resize((nw, nh), Image.BOX)).astype(np.float32) / 255.0)
 
 
-def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM) -> PhotoIR:
+def _v2_header(ir_w, ir_h, telemetry, layers, grid, depth_separation, layer_method) -> str:
+    """Compact Photo-IR v2 header: every integer packed as ONE codebook char
+    (1 real Qwen3 token each). Layout (see read_guide.md):
+      IR2 {W}x{H} m{N|H}
+      Z {11 zone tenths-%}
+      C {clipS_tenths, clipH_tenths, kelvin, tint_x1000+8000, warmth_x1000+8000}
+      W {skinK, bodyK, skyK, bgK} (0=absent)
+      K {mode 0=diffuse/1=directional, conf_x1000, az+1 (0=none), el}
+      skin|body|sky|bg|bright {cov_tenths, bbox16 x4, lab(Lx1000,ax1000+8000,bx1000+8000), noise_x1000, depth_x100}
+      X {bright_idx, dark_idx, depthsep_x1000}
+    """
+    t = telemetry
+    lines = [f"IR2 {ir_w}x{ir_h} m{'N' if layer_method != 'heuristic_fallback' else 'H'}"]
+    lines.append("Z " + pack_values(*[round(float(z) * 10) for z in t.zone_pct]))
+    lines.append("C " + pack_values(round(t.shadow_clip_pct * 10), round(t.highlight_clip_pct * 10),
+                                     round(t.est_kelvin), round(t.tint * 1000) + 8000, round(t.warmth * 1000) + 8000))
+    def _rk(k):
+        r = (t.region_wb or {}).get(k, {})
+        return r.get("est_kelvin", 0) if r.get("present") else 0
+    lines.append("W " + pack_values(_rk("subject_skin"), _rk("subject_body"), _rk("sky"), _rk("background")))
+    k = t.key_light or {}
+    mode = 1 if k.get("azimuth_deg") is not None else 0
+    lines.append("K " + pack_values(mode, round((k.get("confidence") or 0) * 1000),
+                                     (round(k["azimuth_deg"]) + 1 if mode else 0),
+                                     (round(k["elevation_deg"]) if mode else 0)))
+    short = {"subject_skin": "skin", "subject_body": "body", "sky": "sky",
+             "background": "bg", "bright_distractions": "bright"}
+    for lay in layers:
+        if lay.bbox is None:
+            lines.append(short[lay.name] + " " + pack_values(*([0] * 10)))
+            continue
+        x0, y0, x1, y1 = lay.bbox
+        m = lay.mean_lab or (0.0, 0.0, 0.0)
+        lines.append(short[lay.name] + " " + pack_values(
+            round(lay.coverage_pct * 10), round(x0 * 16 / ir_w), round(y0 * 16 / ir_h),
+            round(x1 * 16 / ir_w), round(y1 * 16 / ir_h), round(m[0] * 1000),
+            round(m[1] * 1000) + 8000, round(m[2] * 1000) + 8000,
+            round(lay.noise_sigma * 1000), round(lay.depth_rank * 100) if lay.depth_rank is not None else 0))
+    br, bc = grid.find_brightest_cell()
+    di = int(np.argmin(grid.cells[..., 0])); dr, dc = divmod(di, grid.cols)
+    lines.append("X " + pack_values(br * 16 + bc, dr * 16 + dc, round((depth_separation or 0) * 1000)))
+    return "\n".join(lines)
+
+
+def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM, format: str = "v2") -> PhotoIR:
     h0, w0 = srgb.shape[:2]
     work = _downscale_for_analysis(srgb, analysis_max_dim)
     oklab = linear_srgb_to_oklab(srgb_to_linear(work))
@@ -113,18 +157,24 @@ def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM)
     for r in range(16):
         lines.append(f"r{r+1:<2} " + " ".join(
             f"{int(v[0]):02d}{int(v[1]):02d}{int(v[2]):02d}{int(v[3]):02d}" for v in grid.cells[r]))
-    text = "\n".join(lines)
+    if format == "v2":
+        text = _v2_header(w0, h0, telemetry, layers, grid, analysis.depth_separation, analysis.method) \
+            + "\n" + pack_grid_cells(grid.cells)
+    elif format == "v1":
+        text = "\n".join(lines)
+    else:
+        raise ValueError(f"unknown Photo-IR format {format!r} (expected 'v2' or 'v1')")
     return PhotoIR(w0, h0, telemetry, grid, layers, text,
                    depth_separation=analysis.depth_separation, layer_method=analysis.method)
 
 
-def encode_image(path_or_array) -> str:
-    """Encode an image path or gamma-sRGB array -> Photo-IR string."""
-    return compile_photo_ir(load_srgb_float32(path_or_array)).text
+def encode_image(path_or_array, format: str = "v2") -> str:
+    """Encode an image path or gamma-sRGB array -> Photo-IR string (v2 packed default)."""
+    return compile_photo_ir(load_srgb_float32(path_or_array), format=format).text
 
 
-def encode_image_ir(path_or_array) -> PhotoIR:
-    return compile_photo_ir(load_srgb_float32(path_or_array))
+def encode_image_ir(path_or_array, format: str = "v2") -> PhotoIR:
+    return compile_photo_ir(load_srgb_float32(path_or_array), format=format)
 
 
 __all__ = ["PhotoIR", "compile_photo_ir", "encode_image", "encode_image_ir"]

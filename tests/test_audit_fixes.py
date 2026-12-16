@@ -42,7 +42,7 @@ def test_rgba_and_grayscale_inputs(tmp_path):
 
 def test_large_image_analysis_downscale():
     img = np.tile(np.linspace(0, 1, 3000, np.float32)[None, :, None], (2000, 1, 3)).astype(np.float32)
-    ir = encode_image_ir(img)
+    ir = encode_image_ir(img, format="v1")
     assert (ir.width, ir.height) == (3000, 2000)          # original dims reported
     assert "analysis 1024x682" in ir.text                 # telemetry at capped res
     assert ir.grid.cells.shape == (16, 16, 4)

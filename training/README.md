@@ -1,17 +1,53 @@
-# Training pipeline (Phase 2–3)
+# Training pipeline — Colab / Kaggle first (no Mac training)
 
-1. **Dataset** — `parse_fivek.py` converts FiveK/PlayRaw `.xmp` sidecars to
-   Vyse `edit_ops` JSONL with 50/50 `[AUTO]` intent dropout (seeded).
-2. **Critique distillation** — run a teacher model over
-   `(Photo-IR_before, edit_ops, Photo-IR_after)` to synthesise grounded
-   `<vision>`/`<critique>` text citing grid cells (offline, one pass).
-   Output joins the JSONL as the SFT completion.
-3. **SFT** — `mlx_lm lora` with `mlx_lora_config.yaml` (Qwen3-4B 4-bit,
-   rank 16, alpha 32 ⇒ scale 2.0, `mask_prompt: true`, all-linear).
-   Prepare chat data: system = `vyse_mind/read_guide.md`, user =
-   `Intent: …\n\n<Photo-IR>`, assistant = `<vision>…<edit_ops>`.
-4. **GRPO/DAPO** — sample N plans/photo, render with Vyse-Engine,
-   recompile Photo-IR_after, reward
-   `R = 0.4·physics + 0.3·separation + 0.3·aesthetic`
-   (physics/separation are the Critic's deterministic terms).
-   Not runnable until step 3 produces an adapter — by design, no fake loop.
+All LoRA training runs on **Google Colab (T4 16GB)** or **Kaggle (P100 / 2×T4)**.
+Nothing heavy is downloaded on the development Mac: neural perception weights,
+the Qwen tokenizer, torch training stacks and adapters are fetched/created in
+the notebook environment only.
+
+## Notebooks (start here)
+
+| Notebook | Purpose |
+|---|---|
+| `notebooks/01_vyse_prepare_data.ipynb` | Drive/Kaggle setup, build chat JSONL, inspect real Qwen token lengths |
+| `notebooks/02_vyse_train_sft_lora.ipynb` | 4-bit QLoRA SFT (NF4, r16/α32, completion-only loss), adapter zip + inference check |
+| `notebooks/03_vyse_train_grpo_rl.ipynb` | GRPO with Vyse-Engine+Critic verifiable rewards, final adapter + GGUF merge notes |
+
+## Scripts (notebooks are thin wrappers around these)
+
+1. **Parse** — `parse_xmp.py` (Lightroom/Darktable sidecars → ops),
+   `parse_fivek.py` (FiveK/PlayRaw stacks → JSONL, seeded 50/50 `[AUTO]` dropout).
+2. **Optional teacher distillation** — `distill_critiques.py`
+   (`--dry-run` needs no key/network; resume-on-interrupt JSONL cache;
+   OpenAI-compatible endpoints incl. Gemini-compatible gateways).
+3. **Build SFT data** — `build_dataset.py`: chat JSONL
+   (`messages=[system=Read Guide, user=Intent+Photo-IR v2, assistant=<vision>/<critique>/<edit_ops>]`
+   plus `prompt`/`completion` text fields), train/val split.
+4. **SFT** — `train_sft_cuda.py`: transformers+peft+bitsandbytes NF4 QLoRA via
+   TRL `SFTTrainer`, bf16/fp16 auto-detect (`torch.cuda.is_bf16_supported()`),
+   gradient checkpointing, `paged_adamw_8bit`, `completion_only_loss=True`.
+   `--smoke-test` validates collation on CPU with no GPU/downloads/deps.
+5. **GRPO** — `train_grpo_cuda.py`: TRL `GRPOTrainer`, reward =
+   `0.4·physics + 0.3·separation + 0.3·target-alignment − penalties`
+   computed by rendering candidate plans through Vyse-Engine (512px preview)
+   and scoring with Vyse-Critic. `--smoke-test` checks the reward fn on CPU.
+
+## Hardware envelope (16GB VRAM)
+
+Qwen3-4B NF4 ≈ 2.8GB weights; LoRA r16 optimizer states + activations with
+grad-checkpointing and effective batch 16 (1×16 accumulation) fit comfortably.
+Seq len 2048 covers Read Guide + Photo-IR v2 (<650 tok) + completion.
+
+## Local inference with a trained adapter
+
+Download the adapter zip from Drive/Kaggle, then on the Mac:
+
+```python
+from vyse_mind.inference import generate_peft   # transformers+peft, MPS/CPU
+plan = generate_peft(photo_ir, "[AUTO]", adapter_path="path/to/adapter")
+```
+
+Or merge to GGUF (notebook 03, last cell) and use `backend="llama.cpp"`.
+
+`mlx_lora_config.yaml` is retained for reference only — MLX training is no
+longer the supported path.

@@ -130,6 +130,64 @@ def zoom_cell(image, row: int, col: int, subgrid: int = 8) -> GridEncoding:
     return encode_from_oklab(oklab, subgrid, subgrid)
 
 
+# --- Packed encoding (Photo-IR v2): 2 codebook chars per cell ----------------
+# Each cell (LL,AA,BB,FF each 00-99) packs to x = ((LL*100+AA)*100+BB)*100+FF
+# (<100^4 < 2^28), emitted as two chars: codebook[x>>14], codebook[x&0x3FFF].
+# The codebook (vyse_eye/codebook.json) holds 16384 distinct single-Qwen-token
+# characters, so a 16x16 grid costs exactly 512 tokens + 15 newlines.
+# Decode is exact (see unpack_grid_cells / tests).
+_CODEBOOK = None
+_CODEBOOK_INDEX = None
+
+
+def load_codebook() -> list:
+    global _CODEBOOK, _CODEBOOK_INDEX
+    if _CODEBOOK is None:
+        import json
+        from pathlib import Path
+        _CODEBOOK = json.loads((Path(__file__).with_name("codebook.json")).read_text(encoding="utf-8"))
+        _CODEBOOK_INDEX = {c: i for i, c in enumerate(_CODEBOOK)}
+    return _CODEBOOK
+
+
+def pack_values(*values: int) -> str:
+    """Pack integers (clamped 0..16383) as codebook chars: 1 Qwen token each."""
+    cb = load_codebook()
+    return "".join(cb[max(0, min(16383, int(v)))] for v in values)
+
+
+def unpack_values(text: str) -> list:
+    load_codebook()
+    return [_CODEBOOK_INDEX[c] for c in text]
+
+
+def pack_grid_cells(cells: np.ndarray) -> str:
+    """16x16x4 int cells -> 16 packed lines of 32 chars."""
+    cb = load_codebook()
+    rows = []
+    for r in range(cells.shape[0]):
+        row = ""
+        for c in range(cells.shape[1]):
+            LL, AA, BB, FF = (int(x) for x in cells[r, c])
+            x = ((LL * 100 + AA) * 100 + BB) * 100 + FF
+            row += cb[x >> 14] + cb[x & 0x3FFF]
+        rows.append(row)
+    return "\n".join(rows)
+
+
+def unpack_grid_cells(text: str) -> np.ndarray:
+    """Inverse of pack_grid_cells: packed text -> (16,16,4) int array. Lossless."""
+    load_codebook()
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    cells = np.zeros((len(lines), len(lines[0]) // 2, 4), dtype=np.int32)
+    for r, ln in enumerate(lines):
+        for c in range(cells.shape[1]):
+            x = (_CODEBOOK_INDEX[ln[2 * c]] << 14) | _CODEBOOK_INDEX[ln[2 * c + 1]]
+            FF = x % 100; x //= 100; BB = x % 100; x //= 100; AA = x % 100; LL = x // 100
+            cells[r, c] = (LL, AA, BB, FF)
+    return cells
+
+
 __all__ = [
     "GRID",
     "GridEncoding",
@@ -138,4 +196,9 @@ __all__ = [
     "zoom_cell",
     "parse_cell_ref",
     "cell_ref",
+    "load_codebook",
+    "pack_values",
+    "unpack_values",
+    "pack_grid_cells",
+    "unpack_grid_cells",
 ]
