@@ -96,9 +96,15 @@ def _hsl_to_rgb(H, S, L):
     rgb = np.zeros(H.shape + (3,), np.float32)
     seg = (H // 60.0).astype(int) % 6
     table = [(C, X, 0), (X, C, 0), (0, C, X), (0, X, C), (X, 0, C), (C, 0, X)]
-    for i, (rr, gg, bb) in enumerate(table):
+    for i, comps in enumerate(table):
         sel = seg == i
-        rgb[..., 0][sel] = rr[sel]; rgb[..., 1][sel] = gg[sel]; rgb[..., 2][sel] = bb[sel]
+        if not sel.any():
+            continue
+        for ch, val in enumerate(comps):
+            # table mixes arrays (C/X) with scalar 0; broadcast scalars first
+            # (audit bug: `0[sel]` raised TypeError on any image hitting those segments)
+            v = np.full(H.shape, float(val), np.float32) if np.isscalar(val) else val
+            rgb[..., ch][sel] = v[sel]
     return (rgb + m[..., None]).astype(np.float32)
 
 

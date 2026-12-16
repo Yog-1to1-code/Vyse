@@ -54,6 +54,16 @@ def test_clarity_grain_deterministic_and_changes():
     assert not np.allclose(a, img)
 
 
+def test_hsl_shift_all_hue_segments():
+    # regression: _hsl_to_rgb crashed on segments with scalar-0 channels (audit run_01)
+    from vyse_eye.oklab import srgb_to_linear
+    colors = np.array([[1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 1, 1], [0, 0, 1], [1, 0, 1]], np.float32)
+    img = srgb_to_linear(np.tile(colors[None, :, :], (4, 1, 1)).repeat(4, 0)).astype(np.float32)
+    out = apply_op(img, EditOp(op="hsl_shift", hue_center=210, delta_h=10, delta_s=0.2, delta_l=0.05))
+    assert out.shape == img.shape and np.isfinite(out).all()
+    assert not np.allclose(out, img)
+
+
 def test_schema_parser():
     text = """<vision>warm portrait</vision><critique>face dark</critique>
 <edit_ops>[{"op":"exposure","ev":0.5}]</edit_ops>"""

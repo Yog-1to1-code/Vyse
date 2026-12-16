@@ -1,0 +1,20 @@
+[
+  {
+    "op": "exposure",
+    "ev": 0.3
+  },
+  {
+    "op": "tone_curve",
+    "highlights": -0.2,
+    "shadows": 0.2
+  },
+  {
+    "op": "oklab_wb",
+    "delta_b": 0.02
+  },
+  {
+    "op": "vignette",
+    "amount": -0.18,
+    "midpoint": 0.65
+  }
+]
