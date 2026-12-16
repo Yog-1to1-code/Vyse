@@ -42,7 +42,6 @@ def compile_photo_ir(srgb: np.ndarray) -> PhotoIR:
     br, bc = grid.find_brightest_cell()
     dark_idx = int(np.argmin(grid.cells[..., 0]))
     dr, dc = divmod(dark_idx, grid.cols)
-    header = "\n".join(layers_text(layers)) if False else ""
     lines = [
         "PHOTO-IR v1 (Oklab perceptual telemetry; grid cols A-P rows 1-16; "
         "cell=LLAABBFF: LL 00-99 lightness, AA 50=neutral red-green, "
@@ -63,10 +62,6 @@ def compile_photo_ir(srgb: np.ndarray) -> PhotoIR:
             f"{int(v[0]):02d}{int(v[1]):02d}{int(v[2]):02d}{int(v[3]):02d}" for v in grid.cells[r]))
     text = "\n".join(lines)
     return PhotoIR(w, h, telemetry, grid, layers, text)
-
-
-def layers_text(layers):  # pragma: no cover - retained helper
-    return [l.to_text() for l in layers]
 
 
 def encode_image(path_or_array) -> str:
