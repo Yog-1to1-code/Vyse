@@ -13,20 +13,20 @@ import numpy as np
 def gaussian_blur(arr: np.ndarray, sigma: float) -> np.ndarray:
     """Separable Gaussian blur (float32), sigma in pixels. Uses cv2 if present."""
     if sigma <= 0.05:
-        return arr.astype(np.float32)
+        return arr.astype(np.float32, copy=False)
     try:
         import cv2
 
-        return cv2.GaussianBlur(arr.astype(np.float32), (0, 0), sigmaX=float(sigma)).astype(np.float32)
+        return cv2.GaussianBlur(arr.astype(np.float32, copy=False), (0, 0), sigmaX=float(sigma)).astype(np.float32, copy=False)
     except Exception:
         # numpy fallback: simple separable kernel
         radius = max(1, int(3 * sigma))
         x = np.arange(-radius, radius + 1, dtype=np.float32)
         k = np.exp(-(x ** 2) / (2 * sigma ** 2)); k /= k.sum()
-        out = arr.astype(np.float32)
+        out = arr.astype(np.float32, copy=False)
         for axis in (0, 1):
             out = np.apply_along_axis(lambda m: np.convolve(m, k, mode="same"), axis, out)
-        return out.astype(np.float32)
+        return out.astype(np.float32, copy=False)
 
 
 def cell_rect_mask(shape, row0, col0, row1, col1) -> np.ndarray:
@@ -60,9 +60,9 @@ def resolve_mask(scope: str, linear_rgb: np.ndarray, feather_px: float = 32.0) -
         masks = get_masks_for_scope(linear_rgb)
         if scope not in masks:
             raise KeyError(f"unknown mask scope {scope!r}; available: {sorted(masks)}")
-        mask = masks[scope].astype(np.float32)
+        mask = masks[scope].astype(np.float32, copy=False)
     blurred = gaussian_blur(mask, sigma=max(feather_px / 2.0, 0.0))
-    return np.clip(blurred, 0.0, 1.0).astype(np.float32)
+    return np.clip(blurred, 0.0, 1.0).astype(np.float32, copy=False)
 
 
 __all__ = ["gaussian_blur", "cell_rect_mask", "resolve_mask"]

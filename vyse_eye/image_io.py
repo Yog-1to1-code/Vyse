@@ -25,23 +25,23 @@ def load_srgb_float32(source) -> np.ndarray:
         if arr.shape[-1] == 4:
             arr = arr[..., :3]
         if arr.dtype == np.uint8:
-            return (arr.astype(np.float32) / 255.0).astype(np.float32)
+            return (arr.astype(np.float32, copy=False) / 255.0).astype(np.float32, copy=False)
         if arr.dtype == np.uint16:
-            return (arr.astype(np.float32) / 65535.0).astype(np.float32)
-        return np.clip(arr.astype(np.float32), 0.0, 1.0)
+            return (arr.astype(np.float32, copy=False) / 65535.0).astype(np.float32, copy=False)
+        return np.clip(arr.astype(np.float32, copy=False), 0.0, 1.0)
     try:
         from PIL import Image, ImageOps
     except ImportError as exc:  # pragma: no cover
         raise ImportError("Pillow required to load images") from exc
     if hasattr(source, "convert"):  # PIL Image
         img = ImageOps.exif_transpose(source).convert("RGB")
-        return (np.asarray(img).astype(np.float32) / 255.0).astype(np.float32)
+        return (np.asarray(img).astype(np.float32, copy=False) / 255.0).astype(np.float32, copy=False)
     path = Path(source)
     if path.suffix.lower() in RAW_EXTENSIONS:
         return load_raw_srgb_float32(path)
     with Image.open(path) as img:
         img = ImageOps.exif_transpose(img).convert("RGB")
-        return (np.asarray(img).astype(np.float32) / 255.0).astype(np.float32)
+        return (np.asarray(img).astype(np.float32, copy=False) / 255.0).astype(np.float32, copy=False)
 
 
 def load_raw_srgb_float32(path) -> np.ndarray:
@@ -56,7 +56,7 @@ def load_raw_srgb_float32(path) -> np.ndarray:
         rgb = raw.postprocess(
             output_bps=16, no_auto_bright=True, use_camera_wb=True, gamma=(2.222, 4.5)
         )
-    return (rgb.astype(np.float32) / 65535.0).astype(np.float32)
+    return (rgb.astype(np.float32, copy=False) / 65535.0).astype(np.float32, copy=False)
 
 
 def load_uint8_srgb(source) -> np.ndarray:
@@ -89,7 +89,7 @@ def load_linear_float32(source) -> np.ndarray:
     if isinstance(source, np.ndarray) and source.dtype == np.float32:
         return srgb_to_linear(source)
     lut = srgb_to_linear(np.arange(256, dtype=np.float32) / 255.0)
-    return lut[load_uint8_srgb(source)].astype(np.float32)
+    return lut[load_uint8_srgb(source)].astype(np.float32, copy=False)
 
 
 def downscale_area(arr: np.ndarray, max_dim: int) -> np.ndarray:
@@ -101,21 +101,23 @@ def downscale_area(arr: np.ndarray, max_dim: int) -> np.ndarray:
     nh = max(1, int(h * max_dim / max(h, w)))
     try:
         import cv2
-        return cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA).astype(np.float32)
+        out = cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA)
+        return out if arr.dtype == np.uint8 else out.astype(np.float32, copy=False)
     except Exception:
         from PIL import Image
         im = Image.fromarray((np.clip(arr, 0, 1) * 255).astype(np.uint8)).resize((nw, nh), Image.BOX)
-        return (np.asarray(im).astype(np.float32) / 255.0)
+        return (np.asarray(im).astype(np.float32, copy=False) / 255.0)
 
 
 def save_srgb_float32(img_srgb: np.ndarray, path) -> str:
     """Gamma sRGB float32 -> 8-bit PNG/JPEG on disk (only quantisation point)."""
     from PIL import Image
 
-    arr = np.clip(np.asarray(img_srgb, dtype=np.float32), 0.0, 1.0)
+    arr = np.clip(np.asarray(img_srgb, dtype=np.float32), 0.0, 1.0)  # the one owned copy
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray((arr * 255.0 + 0.5).astype(np.uint8)).save(out)
+    arr *= np.float32(255.0); arr += np.float32(0.5)  # in-place scale (no extra full-frame temp)
+    Image.fromarray(arr.astype(np.uint8)).save(out)
     return str(out)
 
 

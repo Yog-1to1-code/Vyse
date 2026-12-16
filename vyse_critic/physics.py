@@ -27,6 +27,7 @@ class CriticReport:
     highlight_clip_delta_pct: float = 0.0
     shadow_clip_delta_pct: float = 0.0
     halo_count: int = 0
+    halo_frac: float = 0.0  # fraction of mask-edge pixels flagged (preview-res detector)
     skin_drift: float = 0.0  # hue-angle drift of tracked skin pixels (deg)
     separation_before: float = 0.0
     separation_after: float = 0.0
@@ -85,7 +86,41 @@ def count_halos(grid_cells: np.ndarray) -> int:
     return halos
 
 
-def analyze_oklab(before_oklab: np.ndarray, after_oklab: np.ndarray) -> CriticReport:
+def _laplacian_abs(L: np.ndarray) -> np.ndarray:
+    p = np.pad(L.astype(np.float32, copy=False), 1, mode="reflect")
+    lap = 4.0 * p[1:-1, 1:-1] - p[:-2, 1:-1] - p[2:, 1:-1] - p[1:-1, :-2] - p[1:-1, 2:]
+    return np.abs(lap).astype(np.float32, copy=False)
+
+
+def _erode4(mask: np.ndarray) -> np.ndarray:
+    m = mask.astype(bool)
+    up = np.zeros_like(m); up[1:] = m[:-1]
+    dn = np.zeros_like(m); dn[:-1] = m[1:]
+    lf = np.zeros_like(m); lf[:, 1:] = m[:, :-1]
+    rt = np.zeros_like(m); rt[:, :-1] = m[:, 1:]
+    return m & up & dn & lf & rt
+
+
+def halo_at_mask_edge(before_L: np.ndarray, after_L: np.ndarray, mask: np.ndarray,
+                      edge_thresh: float = 0.10, before_thresh: float = 0.04):
+    """Preview/native-res halo check along a feathered mask boundary.
+
+    Flags edge pixels where the edit *created* a strong Laplacian spike
+    (|lap_after| > thresh while |lap_before| <= before_thresh) — i.e. a hard
+    cutout edge the photo didn't have. Returns (count, frac_of_edge, mean_after, mean_before).
+    """
+    m = np.asarray(mask) > 0.5
+    if m.sum() < 20 or m.all():
+        return 0, 0.0, 0.0, 0.0
+    edge = m & ~_erode4(m)
+    if edge.sum() < 10:
+        return 0, 0.0, 0.0, 0.0
+    la = _laplacian_abs(after_L); lb = _laplacian_abs(before_L)
+    flagged = edge & (la > edge_thresh) & (lb <= before_thresh)
+    return int(flagged.sum()), float(flagged.sum() / edge.sum()), float(la[edge].mean()), float(lb[edge].mean())
+
+
+def analyze_oklab(before_oklab: np.ndarray, after_oklab: np.ndarray, mask: np.ndarray | None = None) -> CriticReport:
     from vyse_eye.grid_encoder import encode_from_oklab
     from vyse_eye.telemetry import compute_telemetry, skin_mask_oklab
 
@@ -102,10 +137,18 @@ def analyze_oklab(before_oklab: np.ndarray, after_oklab: np.ndarray) -> CriticRe
     if rep.shadow_clip_delta_pct > 2.0:
         rep.issues.append(Issue("shadow_clipping", rep.shadow_clip_delta_pct / 10.0,
                                 f"Zone 0 grew {rep.shadow_clip_delta_pct:.2f}pts (>2.0)"))
-    rep.halo_count = count_halos(encode_from_oklab(after_oklab).cells)
-    if rep.halo_count > 0:
-        rep.issues.append(Issue("mask_halo", min(rep.halo_count * 0.05, 1.0),
-                                f"{rep.halo_count} hard-edge(FF>75) cells touch smooth(FF<15) cells"))
+    if mask is not None and np.asarray(mask).any():
+        cnt, frac, ea, eb = halo_at_mask_edge(before_oklab[..., 0], after_oklab[..., 0], mask)
+        rep.halo_count = cnt; rep.halo_frac = frac
+        if frac > 0.05 and cnt >= 10:
+            rep.issues.append(Issue("mask_halo", min(frac * 10.0, 1.0),
+                                    f"{cnt} mask-edge pixels ({frac:.0%} of edge) gained |lap|>{0.10:.2f} "
+                                    f"from edit (edge mean|lap| {eb:.3f}->{ea:.3f}) — hard/unfeathered mask suspected"))
+    else:
+        rep.halo_count = count_halos(encode_from_oklab(after_oklab).cells)
+        if rep.halo_count > 0:
+            rep.issues.append(Issue("mask_halo", min(rep.halo_count * 0.05, 1.0),
+                                    f"{rep.halo_count} hard-edge(FF>75) cells touch smooth(FF<15) cells"))
     # skin drift: track pixels that were skin before, inspect them after
     skin_before = skin_mask_oklab(before_oklab)
     if skin_before.sum() >= 20:
@@ -119,9 +162,11 @@ def analyze_oklab(before_oklab: np.ndarray, after_oklab: np.ndarray) -> CriticRe
     return rep
 
 
-def analyze_images(before_linear: np.ndarray, after_linear: np.ndarray) -> CriticReport:
-    """before/after are linear-sRGB float32 arrays (or gamma arrays if caller converted)."""
-    return analyze_oklab(_oklab_of(before_linear), _oklab_of(after_linear))
+def analyze_images(before_linear: np.ndarray, after_linear: np.ndarray, mask: np.ndarray | None = None) -> CriticReport:
+    """before/after are linear-sRGB float32 arrays. ``mask`` (float/bool HxW) enables
+    the preview-resolution mask-edge halo detector; without it the 16x16 grid
+    FF-adjacency check is used (legacy fallback)."""
+    return analyze_oklab(_oklab_of(before_linear), _oklab_of(after_linear), mask=mask)
 
 
 def suggested_fix(rep: CriticReport) -> list[dict]:
@@ -138,4 +183,5 @@ def suggested_fix(rep: CriticReport) -> list[dict]:
     return fixes
 
 
-__all__ = ["Issue", "CriticReport", "analyze_images", "analyze_oklab", "count_halos", "suggested_fix"]
+__all__ = ["Issue", "CriticReport", "analyze_images", "analyze_oklab", "count_halos",
+           "halo_at_mask_edge", "suggested_fix"]

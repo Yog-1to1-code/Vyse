@@ -36,6 +36,22 @@ def test_best_of_three_picks_sane_branch():
     assert res.winner.rendered_linear.shape == (128, 128, 3)
 
 
+def test_halo_detector_triggers_on_unfeathered_mask():
+    # Phase-2: hard-edged local dodge must trip the mask-edge halo detector;
+    # the same edit properly feathered must not.
+    from vyse_engine.masks import resolve_mask
+    from vyse_engine.ops import apply_op
+    img = np.full((128, 128, 3), 0.18, np.float32)
+    hard = EditOp(op="local_dodge_burn", scope="cell_A1-H16", ev=1.5, feather_px=0)
+    rep_hard = analyze_images(img, apply_op(img, hard),
+                                mask=resolve_mask(hard.scope, img, feather_px=0))
+    assert any(i.kind == "mask_halo" for i in rep_hard.issues), rep_hard.to_text()
+    soft = EditOp(op="local_dodge_burn", scope="cell_A1-H16", ev=1.5, feather_px=48)
+    rep_soft = analyze_images(img, apply_op(img, soft),
+                                mask=resolve_mask(soft.scope, img, feather_px=48))
+    assert not any(i.kind == "mask_halo" for i in rep_soft.issues), rep_soft.to_text()
+
+
 def test_renderer_roundtrip_save(tmp_path):
     from vyse_engine.renderer import render_image
     img = synthetic_gamma()

@@ -13,13 +13,14 @@ from vyse_eye.oklab import linear_to_srgb
 from vyse_mind.schema import EditOp
 
 
-def apply_ops(linear_rgb: np.ndarray, ops: Iterable[Union[EditOp, dict]]) -> np.ndarray:
-    """Apply ops sequentially to a linear float32 image. Accepts EditOp or dicts."""
+def apply_ops(linear_rgb: np.ndarray, ops: Iterable[Union[EditOp, dict]], inplace: bool = False) -> np.ndarray:
+    """Apply ops sequentially. inplace=True lets exposure/vignette reuse the
+    buffer (cuts peak RSS on native-res winner renders)."""
     img = np.asarray(linear_rgb, dtype=np.float32)
     for raw in ops:
         op = raw if isinstance(raw, EditOp) else EditOp(**dict(raw))
-        img = apply_op(img, op)
-    return img.astype(np.float32)
+        img = apply_op(img, op, inplace=inplace)
+    return img.astype(np.float32, copy=False)
 
 
 def render_image(source, ops, output_path=None) -> np.ndarray:

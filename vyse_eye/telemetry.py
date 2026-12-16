@@ -85,16 +85,16 @@ def estimate_key_light(oklab: np.ndarray, depth: np.ndarray | None = None,
     unreliable shading cue). Reports ``mode='diffuse/ambiguous'`` when the
     gradient field is incoherent instead of emitting noisy angles.
     """
-    L = oklab[..., 0].astype(np.float32)
+    L = oklab[..., 0].astype(np.float32, copy=False)
     gy, gx = np.gradient(L)
     w = np.ones_like(L)
     if depth is not None:
-        d = depth.astype(np.float32)
+        d = depth.astype(np.float32, copy=False)
         dgy, dgx = np.gradient(d)
         dmag = np.sqrt(dgx * dgx + dgy * dgy)
         w = 1.0 / (1.0 + 20.0 * dmag)  # planar surfaces weigh most
     if mask is not None and mask.any():
-        w = w * mask.astype(np.float32)
+        w = w * mask.astype(np.float32, copy=False)
     wsum = float(w.sum()) + 1e-9
     sx = float((gx * w).sum() / wsum); sy = float((gy * w).sum() / wsum)
     mean_abs = float((np.sqrt(gx * gx + gy * gy) * w).sum() / wsum)
@@ -110,7 +110,7 @@ def estimate_key_light(oklab: np.ndarray, depth: np.ndarray | None = None,
 
 def _key_light(oklab: np.ndarray) -> dict:
     """Dominant luminance-gradient direction as a crude key-light estimate."""
-    L = oklab[..., 0].astype(np.float32)
+    L = oklab[..., 0].astype(np.float32, copy=False)
     gy, gx = np.gradient(L)
     mx, my = float(np.abs(gx).mean()), float(np.abs(gy).mean())
     # Brighter side opposite the falling gradient: light comes *from* bright side.
@@ -141,9 +141,9 @@ def compute_region_wb(oklab: np.ndarray, masks: dict) -> dict:
 
 
 def compute_telemetry(oklab: np.ndarray) -> Telemetry:
-    L = oklab[..., 0].astype(np.float32)
+    L = oklab[..., 0].astype(np.float32, copy=False)
     zone_idx = np.clip((L * 11.0).astype(int), 0, 10)
-    counts = np.bincount(zone_idx.ravel(), minlength=11).astype(np.float32)
+    counts = np.bincount(zone_idx.ravel(), minlength=11).astype(np.float32, copy=False)
     zone_pct = counts / max(counts.sum(), 1.0) * 100.0
     mean_lab = tuple(float(v) for v in oklab.reshape(-1, 3).mean(axis=0))
     skin = skin_mask_oklab(oklab)

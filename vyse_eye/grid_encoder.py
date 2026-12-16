@@ -20,7 +20,7 @@ GRID = 16
 
 def _laplacian_energy(lightness: np.ndarray) -> np.ndarray:
     """Mean absolute Laplacian of L per pixel (3x3 kernel, reflect padding)."""
-    L = lightness.astype(np.float32)
+    L = lightness.astype(np.float32, copy=False)
     p = np.pad(L, 1, mode="reflect")
     lap = (
         4.0 * p[1:-1, 1:-1]
@@ -29,7 +29,7 @@ def _laplacian_energy(lightness: np.ndarray) -> np.ndarray:
         - p[1:-1, :-2]
         - p[1:-1, 2:]
     )
-    return np.abs(lap).astype(np.float32)
+    return np.abs(lap).astype(np.float32, copy=False)
 
 
 def _cell_reduce(arr: np.ndarray, rows: int, cols: int) -> np.ndarray:
@@ -42,7 +42,7 @@ def _cell_reduce(arr: np.ndarray, rows: int, cols: int) -> np.ndarray:
         for c in range(cols):
             x0, x1 = int(c * w / cols), max(int((c + 1) * w / cols), int(c * w / cols) + 1)
             out[r, c] = arr[y0:y1, x0:x1].mean(axis=(0, 1))
-    return out.astype(np.float32)
+    return out.astype(np.float32, copy=False)
 
 
 def _quantize(lab_cells: np.ndarray, ff_cells: np.ndarray) -> np.ndarray:

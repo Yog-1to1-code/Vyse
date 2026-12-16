@@ -55,24 +55,40 @@ def _f32(x) -> np.ndarray:
     return np.asarray(x, dtype=np.float32)
 
 
+def _row_blocks(x: np.ndarray, rows: int = 512):
+    if x.ndim < 2 or x.shape[0] <= rows:
+        yield x
+        return
+    for i in range(0, x.shape[0], rows):
+        yield x[i:i + rows]
+
+
 def srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
-    """Gamma-encoded sRGB [0,1] -> linear sRGB. Works on any leading shape."""
+    """Gamma-encoded sRGB [0,1] -> linear sRGB, row-chunked to bound temporaries."""
     x = _f32(rgb)
-    # np.where evaluates both branches; powers of negatives avoided by clip in mask branch
-    linear = np.where(x <= 0.04045, x / 12.92, ((np.maximum(x, 0.0) + 0.055) / 1.055) ** 2.4)
-    return linear.astype(np.float32)
+    out = np.empty_like(x)
+    for xb, ob in zip(_row_blocks(x), _row_blocks(out)):
+        m = xb > 0.04045
+        lin = xb / np.float32(12.92)
+        if m.any():
+            xm = xb[m]
+            lin[m] = ((xm + np.float32(0.055)) / np.float32(1.055)) ** np.float32(2.4)
+        ob[:] = lin
+    return out
 
 
 def linear_to_srgb(rgb: np.ndarray) -> np.ndarray:
-    """Linear sRGB -> gamma-encoded sRGB. Negative/>1 values use linear extension
-    of the transfer curve (keeps round-trip exact outside [0,1])."""
+    """Linear sRGB -> gamma-encoded sRGB, row-chunked. Negative/>1 values use linear
+    extension of the transfer curve (keeps round-trip exact outside [0,1])."""
     x = _f32(rgb)
-    out = np.where(
-        x <= 0.0031308,
-        x * 12.92,
-        1.055 * np.power(np.maximum(x, 0.0), 1.0 / 2.4) - 0.055,
-    )
-    return out.astype(np.float32)
+    out = np.empty_like(x)
+    for xb, ob in zip(_row_blocks(x), _row_blocks(out)):
+        gam = xb * np.float32(12.92)
+        m = xb > 0.0031308
+        if m.any():
+            gam[m] = np.float32(1.055) * np.power(xb[m], np.float32(1.0 / 2.4)) - np.float32(0.055)
+        ob[:] = gam
+    return out
 
 
 def linear_srgb_to_oklab(rgb: np.ndarray) -> np.ndarray:
@@ -81,7 +97,7 @@ def linear_srgb_to_oklab(rgb: np.ndarray) -> np.ndarray:
     lms = x @ _M1.T
     lms_cbrt = np.cbrt(lms)  # real cube root, handles negatives
     lab = lms_cbrt @ _M2.T
-    return lab.astype(np.float32)
+    return lab.astype(np.float32, copy=False)
 
 
 def oklab_to_linear_srgb(lab: np.ndarray) -> np.ndarray:
@@ -90,7 +106,7 @@ def oklab_to_linear_srgb(lab: np.ndarray) -> np.ndarray:
     lms_cbrt = x @ _M2_INV.T
     lms = lms_cbrt ** 3
     rgb = lms @ _M1_INV.T
-    return rgb.astype(np.float32)
+    return rgb.astype(np.float32, copy=False)
 
 
 def srgb_to_oklab(rgb: np.ndarray) -> np.ndarray:

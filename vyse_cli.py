@@ -35,21 +35,28 @@ def main(argv=None) -> int:
         from vyse_eye.image_io import load_linear_float32
         print(analyze_images(load_linear_float32(args.before), load_linear_float32(args.after)).to_text())
     elif args.cmd == "auto":
-        from vyse_eye.compiler import encode_image_ir
+        # Phase-2 fast path: single decode; telemetry-only (no neural Eye);
+        # branch search on 1024px preview; winner rendered once at native res.
         from vyse_critic.loop import select_best_branch
-        from vyse_eye.image_io import save_srgb_float32
-        from vyse_eye.oklab import linear_to_srgb
+        from vyse_eye.image_io import downscale_area, load_uint8_srgb, save_srgb_float32
+        from vyse_eye.oklab import linear_srgb_to_oklab, linear_to_srgb, srgb_to_linear
+        from vyse_eye.telemetry import compute_telemetry
         from vyse_mind.schema import EditOp, EditPlan
         import numpy as np
-        t = encode_image_ir(args.image).telemetry
+        u8 = load_uint8_srgb(args.image)
+        # Resize uint8 first (full-frame float copy avoided), then convert the small preview.
+        from vyse_eye.oklab import srgb_to_linear as _s2l
+        preview_u8 = downscale_area(u8, 1024)  # uint8 preserved
+        preview_gamma = preview_u8.astype(np.float32) / 255.0
+        t = compute_telemetry(linear_srgb_to_oklab(_s2l(preview_gamma)))
         base = []
         if t.shadow_clip_pct > 2: base.append(EditOp(op="tone_curve", shadows=0.3, blacks=0.1))
         if t.highlight_clip_pct > 1: base.append(EditOp(op="tone_curve", highlights=-0.35, whites=-0.2))
         if not base: base.append(EditOp(op="exposure", ev=0.1))
-        res = select_best_branch(args.image, [EditPlan(edit_ops=base),
+        res = select_best_branch(u8, [EditPlan(edit_ops=base),
                                               EditPlan(edit_ops=base + [EditOp(op="vignette", amount=-0.15)]),
                                               EditPlan(edit_ops=[EditOp(op="tone_curve", shadows=0.15, highlights=-0.15)])])
-        save_srgb_float32(linear_to_srgb(np.clip(res.winner.rendered_linear, 0, None)), args.out)
+        save_srgb_float32(linear_to_srgb(res.winner.rendered_linear), args.out)
         print(res.summary()); print(f"auto-retouched -> {args.out} (branch {res.winner.index})")
     elif args.cmd == "export":
         from vyse_engine.exporter import export_cube, export_xmp

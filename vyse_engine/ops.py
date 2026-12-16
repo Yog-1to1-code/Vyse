@@ -16,15 +16,18 @@ from vyse_mind.schema import EditOp
 
 
 def _blend_masked(full: np.ndarray, edited: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    m = mask[..., None].astype(np.float32)
-    return ((1.0 - m) * full + m * edited).astype(np.float32)
+    m = mask[..., None].astype(np.float32, copy=False)
+    return ((1.0 - m) * full + m * edited).astype(np.float32, copy=False)
 
 
 # 1 ---------------------------------------------------------------- exposure
-def op_exposure(img: np.ndarray, op: EditOp) -> np.ndarray:
+def op_exposure(img: np.ndarray, op: EditOp, inplace: bool = False) -> np.ndarray:
     gain = float(2.0 ** op.ev)
     if op.scope == "global":
-        return (img * gain).astype(np.float32)
+        if inplace:
+            img *= np.float32(gain)
+            return img
+        return (img * gain).astype(np.float32, copy=False)
     mask = resolve_mask(op.scope, img, feather_px=op.feather_px)
     return _blend_masked(img, img * gain, mask)
 
@@ -41,7 +44,7 @@ def _tone_lut_delta(L: np.ndarray, op: EditOp) -> np.ndarray:
         + 0.12 * op.whites * (L ** 4)
         + 0.12 * op.blacks * ((1.0 - L) ** 4)
     )
-    return delta.astype(np.float32)
+    return delta.astype(np.float32, copy=False)
 
 
 def op_tone_curve(img: np.ndarray, op: EditOp) -> np.ndarray:
@@ -50,7 +53,7 @@ def op_tone_curve(img: np.ndarray, op: EditOp) -> np.ndarray:
     new_L = np.clip(L + _tone_lut_delta(L, op), 0.0, 1.0)
     # Preserve chroma ratio where possible (avoid hue rotation), capped.
     ratio = np.where(L > 1e-4, new_L / np.maximum(L, 1e-4), 1.0)
-    ratio = np.clip(ratio, 0.5, 2.0).astype(np.float32)
+    ratio = np.clip(ratio, 0.5, 2.0).astype(np.float32, copy=False)
     out = lab.copy()
     out[..., 0] = new_L
     out[..., 1] *= ratio; out[..., 2] *= ratio
@@ -105,7 +108,7 @@ def _hsl_to_rgb(H, S, L):
             # (audit bug: `0[sel]` raised TypeError on any image hitting those segments)
             v = np.full(H.shape, float(val), np.float32) if np.isscalar(val) else val
             rgb[..., ch][sel] = v[sel]
-    return (rgb + m[..., None]).astype(np.float32)
+    return (rgb + m[..., None]).astype(np.float32, copy=False)
 
 
 def op_hsl_shift(img: np.ndarray, op: EditOp) -> np.ndarray:
@@ -114,12 +117,12 @@ def op_hsl_shift(img: np.ndarray, op: EditOp) -> np.ndarray:
     gamma = linear_to_srgb(np.clip(img, 0.0, None))  # HSL defined on display values
     H, S, L = _rgb_to_hsl(gamma)
     diff = np.abs(((H - op.hue_center + 180.0) % 360.0) - 180.0)
-    w = np.exp(-(diff ** 2) / (2 * 60.0 ** 2)).astype(np.float32)  # 60deg falloff
+    w = np.exp(-(diff ** 2) / (2 * 60.0 ** 2)).astype(np.float32, copy=False)  # 60deg falloff
     H2 = (H + w * op.delta_h) % 360.0
     S2 = np.clip(S * (1.0 + w * op.delta_s) + w * op.delta_s * 0.0, 0.0, 1.0)
     # delta_s >0 boosts saturation multiplicatively; also allow via lerp toward colourful:
     L2 = np.clip(L + w * op.delta_l * 0.5, 0.0, 1.0)
-    edited_gamma = _hsl_to_rgb(H2.astype(np.float32), S2.astype(np.float32), L2.astype(np.float32))
+    edited_gamma = _hsl_to_rgb(H2.astype(np.float32, copy=False), S2.astype(np.float32, copy=False), L2.astype(np.float32, copy=False))
     edited = srgb_to_linear(np.clip(edited_gamma, 0.0, 1.0))
     if op.scope == "global":
         return edited
@@ -130,8 +133,8 @@ def op_hsl_shift(img: np.ndarray, op: EditOp) -> np.ndarray:
 def op_local_dodge_burn(img: np.ndarray, op: EditOp) -> np.ndarray:
     mask = resolve_mask(op.scope, img, feather_px=op.feather_px)
     gain = float(2.0 ** op.ev)
-    factor = (1.0 + mask * (gain - 1.0))[..., None].astype(np.float32)
-    return (img * factor).astype(np.float32)
+    factor = (1.0 + mask * (gain - 1.0))[..., None].astype(np.float32, copy=False)
+    return (img * factor).astype(np.float32, copy=False)
 
 
 # 6 ------------------------------------------------------------ clarity_grain
@@ -146,7 +149,7 @@ def op_clarity_grain(img: np.ndarray, op: EditOp) -> np.ndarray:
         rng = np.random.default_rng(int(op.grain_seed))
         # Grain stronger in shadows (film-like), deterministic per seed.
         strength = np.float32(op.grain_sigma) * (1.0 - 0.5 * np.clip(new_L, 0, 1))
-        new_L = new_L + rng.standard_normal(L.shape).astype(np.float32) * strength
+        new_L = new_L + rng.standard_normal(L.shape).astype(np.float32, copy=False) * strength
     out = lab.copy(); out[..., 0] = np.clip(new_L, 0.0, 1.0)
     edited = oklab_to_linear_srgb(out)
     if op.scope == "global":
@@ -155,19 +158,24 @@ def op_clarity_grain(img: np.ndarray, op: EditOp) -> np.ndarray:
 
 
 # 7 ---------------------------------------------------------------- vignette
-def op_vignette(img: np.ndarray, op: EditOp) -> np.ndarray:
+def op_vignette(img: np.ndarray, op: EditOp, inplace: bool = False) -> np.ndarray:
+    # Broadcast-axis distance: one HxW float32 buffer, reused in-place (Phase-2 RSS cut).
     h, w = img.shape[:2]
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
-    # Elliptical distance honours roundness (1=circular in aspect-corrected space)
-    dx = (xx - cx) / max(w / 2.0, 1.0)
-    dy = (yy - cy) / max(h / 2.0, 1.0)
-    dist = np.sqrt(np.clip((dx * dx + dy * dy) * (0.5 + 0.5 * op.roundness), 0, None)).astype(np.float32)
-    # falloff: 0 inside midpoint radius, smoothstep to 1 at corners
-    t = np.clip((dist - op.midpoint) / max(1.0 - op.midpoint, 1e-6), 0.0, 1.0)
-    falloff = (t * t * (3.0 - 2.0 * t)).astype(np.float32)
-    factor = (1.0 + np.float32(op.amount) * falloff)[..., None]
-    return (img * factor).astype(np.float32)
+    xs = ((np.arange(w, dtype=np.float32) - (w - 1) / 2.0) / max(w / 2.0, 1.0)) ** 2
+    ys = ((np.arange(h, dtype=np.float32) - (h - 1) / 2.0) / max(h / 2.0, 1.0)) ** 2
+    dist = ys[:, None] + xs[None, :]
+    dist *= np.float32(0.5 + 0.5 * op.roundness)
+    np.sqrt(dist, out=dist)
+    dist -= np.float32(op.midpoint)
+    dist /= np.float32(max(1.0 - op.midpoint, 1e-6))
+    np.clip(dist, 0.0, 1.0, out=dist)
+    dist *= dist * (3.0 - 2.0 * dist)  # smoothstep falloff in-place
+    dist *= np.float32(op.amount)
+    dist += 1.0
+    if inplace:
+        img *= dist[..., None]
+        return img
+    return (img * dist[..., None]).astype(np.float32, copy=False)
 
 
 OPS = {
@@ -181,10 +189,14 @@ OPS = {
 }
 
 
-def apply_op(img: np.ndarray, op: EditOp) -> np.ndarray:
+def apply_op(img: np.ndarray, op: EditOp, inplace: bool = False) -> np.ndarray:
     if op.op not in OPS:
         raise ValueError(f"unknown op {op.op!r}")
-    return OPS[op.op](np.asarray(img, dtype=np.float32), op).astype(np.float32)
+    arr = np.asarray(img, dtype=np.float32)
+    fn = OPS[op.op]
+    if inplace and op.op in ("exposure", "vignette"):
+        return fn(arr, op, inplace=True)
+    return fn(arr, op).astype(np.float32, copy=False)
 
 
 __all__ = ["OPS", "apply_op"] + [f"op_{n}" for n in OPS]
