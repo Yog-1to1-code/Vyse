@@ -1,7 +1,8 @@
-"""Main entry: image -> Photo-IR text block (<650 tokens, pure text+numbers).
+"""Main entry: image -> Photo-IR text block (~950-1100 real Qwen3 tokens).
 
-Layout: size line, telemetry, semantic layers, brightest/darkest cells,
-then the 16x16 LL-AA-BB-FF grid (columns A-P, rows 1-16).
+Layout (v2, default): readable ASCII header (zones, clipping, region WB,
+key light, layers) + 12x12 LLABF grid (columns A-L, rows 1-12).
+Format v1 (verbose decimal) retained for debugging.
 """
 from __future__ import annotations
 
@@ -9,7 +10,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from vyse_eye.grid_encoder import GridEncoding, cell_ref, encode_from_oklab, pack_grid_cells, pack_values
+from vyse_eye.grid_encoder import GRID, GridEncoding, cell_ref, encode_from_oklab
 from vyse_eye.image_io import load_srgb_float32
 from vyse_eye.layers import LayerSummary, analyze_layers
 from vyse_eye.oklab import linear_srgb_to_oklab, srgb_to_linear
@@ -40,7 +41,7 @@ ANALYSIS_MAX_DIM = 1024
 def _downscale_for_analysis(srgb: np.ndarray, max_dim: int) -> np.ndarray:
     """Area-average downscale for Eye only (Engine stays native-res).
 
-    A 16x16 grid + global telemetry need ~64px/cell, not 12MP; full-res
+    A 12x12 grid + global telemetry need ~85px/cell, not 12MP; full-res
     float64 Oklab cost ~6s/frame on audit photos vs the <300ms target.
     Foveal zoom (grid_encoder.zoom_cell) intentionally stays native-res."""
     h, w = srgb.shape[:2]
@@ -57,46 +58,53 @@ def _downscale_for_analysis(srgb: np.ndarray, max_dim: int) -> np.ndarray:
 
 
 def _v2_header(ir_w, ir_h, telemetry, layers, grid, depth_separation, layer_method) -> str:
-    """Compact Photo-IR v2 header: every integer packed as ONE codebook char
-    (1 real Qwen3 token each). Layout (see read_guide.md):
-      IR2 {W}x{H} m{N|H}
-      Z {11 zone tenths-%}
-      C {clipS_tenths, clipH_tenths, kelvin, tint_x1000+8000, warmth_x1000+8000}
-      W {skinK, bodyK, skyK, bgK} (0=absent)
-      K {mode 0=diffuse/1=directional, conf_x1000, az+1 (0=none), el}
-      skin|body|sky|bg|bright {cov_tenths, bbox16 x4, lab(Lx1000,ax1000+8000,bx1000+8000), noise_x1000, depth_x100}
-      X {bright_idx, dark_idx, depthsep_x1000}
-    """
+    """Readable ASCII Photo-IR v2 header (natural digits, no packing).
+
+    Grid legend + zones + clipping + region WB + key light + layers.
+    Zone-X band (L>=0.91) is NOT clipping (clip = L>=0.995 / L<=0.005)."""
+    from vyse_eye.telemetry import ZONE_NAMES
     t = telemetry
-    lines = [f"IR2 {ir_w}x{ir_h} m{'N' if layer_method != 'heuristic_fallback' else 'H'}"]
-    lines.append("Z " + pack_values(*[round(float(z) * 10) for z in t.zone_pct]))
-    lines.append("C " + pack_values(round(t.shadow_clip_pct * 10), round(t.highlight_clip_pct * 10),
-                                     round(t.est_kelvin), round(t.tint * 1000) + 8000, round(t.warmth * 1000) + 8000))
-    def _rk(k):
-        r = (t.region_wb or {}).get(k, {})
-        return r.get("est_kelvin", 0) if r.get("present") else 0
-    lines.append("W " + pack_values(_rk("subject_skin"), _rk("subject_body"), _rk("sky"), _rk("background")))
+    method = "neural" if layer_method != "heuristic_fallback" else "heuristic"
+    zones = " ".join(f"{n}:{round(float(z))}" for n, z in zip(ZONE_NAMES, t.zone_pct))
+    lines = [
+        f"Photo-IR v2 {ir_w}x{ir_h} layers={method}",
+        f"Zones % (rounded) {zones}",
+        f"Clip shadow {t.shadow_clip_pct:.1f}% highlight {t.highlight_clip_pct:.1f}% "
+        f"(Zone X band starts L=0.91, not clipped)",
+        f"Oklab mean L{t.mean_lab[0]:.3f} a{t.mean_lab[1]:+.3f} b{t.mean_lab[2]:+.3f} "
+        f"~{t.est_kelvin:.0f}K (a=tint, b=warmth)",
+    ]
+    def _wb(name):
+        r = (t.region_wb or {}).get(name, {})
+        if not r.get("present"):
+            short = {"subject_skin": "skin", "subject_body": "body", "sky": "sky", "background": "bg"}
+            return f"{short.get(name, name)} -"
+        short = {"subject_skin": "skin", "subject_body": "body", "sky": "sky", "background": "bg"}
+        return f"{short.get(name, name)} {r['est_kelvin']}K"
+    _short = {"subject_skin": "skin", "subject_body": "body", "sky": "sky", "background": "bg", "bright_distractions": "bright"}
+    lines.append("RegionWB " + " | ".join(_wb(n) for n in ("subject_skin", "subject_body", "sky", "background")))
+    lines.append(f"Skin {t.skin_pct:.1f}% (Lab on skin layer line)")
     k = t.key_light or {}
-    mode = 1 if k.get("azimuth_deg") is not None else 0
-    lines.append("K " + pack_values(mode, round((k.get("confidence") or 0) * 1000),
-                                     (round(k["azimuth_deg"]) + 1 if mode else 0),
-                                     (round(k["elevation_deg"]) if mode else 0)))
-    short = {"subject_skin": "skin", "subject_body": "body", "sky": "sky",
-             "background": "bg", "bright_distractions": "bright"}
+    if k.get("azimuth_deg") is None:
+        lines.append(f"Key diffuse/ambiguous confidence {k.get('confidence', 0):.2f}")
+    else:
+        lines.append(f"Key directional azimuth {k['azimuth_deg']:.0f} elevation {k['elevation_deg']:.0f} confidence {k.get('confidence', 0):.2f}")
     for lay in layers:
         if lay.bbox is None:
-            lines.append(short[lay.name] + " " + pack_values(*([0] * 10)))
+            lines.append(f"{_short[lay.name]}: absent")
             continue
-        x0, y0, x1, y1 = lay.bbox
         m = lay.mean_lab or (0.0, 0.0, 0.0)
-        lines.append(short[lay.name] + " " + pack_values(
-            round(lay.coverage_pct * 10), round(x0 * 16 / ir_w), round(y0 * 16 / ir_h),
-            round(x1 * 16 / ir_w), round(y1 * 16 / ir_h), round(m[0] * 1000),
-            round(m[1] * 1000) + 8000, round(m[2] * 1000) + 8000,
-            round(lay.noise_sigma * 1000), round(lay.depth_rank * 100) if lay.depth_rank is not None else 0))
+        d = f"{lay.depth_rank:.2f}" if lay.depth_rank is not None else "-"
+        x0, y0, x1, y1 = lay.bbox
+        gx0, gy0 = round(x0 * 12 / ir_w), round(y0 * 12 / ir_h)
+        gx1, gy1 = round(x1 * 12 / ir_w), round(y1 * 12 / ir_h)
+        lines.append(f"{_short[lay.name]} cover {lay.coverage_pct:.1f}% bbox12 ({gx0},{gy0})-({gx1},{gy1}) "
+                     f"Lab {m[0]:.2f},{m[1]:+.2f},{m[2]:+.2f} noise_x1000 {round(lay.noise_sigma * 1000)} depth {d}")
     br, bc = grid.find_brightest_cell()
     di = int(np.argmin(grid.cells[..., 0])); dr, dc = divmod(di, grid.cols)
-    lines.append("X " + pack_values(br * 16 + bc, dr * 16 + dc, round((depth_separation or 0) * 1000)))
+    dsep = f"{depth_separation:.3f}" if depth_separation is not None else "-"
+    lines.append(f"Brightest {cell_ref(br, bc)} token {grid.token(br, bc)} | Darkest {cell_ref(dr, dc)} token {grid.token(dr, dc)} | depth separation {dsep}")
+    lines.append("Grid 12x12 cols A-L rows 1-12, cell LLABF: LL 00-99 lightness, A red-green 0-9 (5 neutral), B yellow-blue 0-9 (5 neutral), F texture 0-9")
     return "\n".join(lines)
 
 
@@ -138,9 +146,8 @@ def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM,
     dark_idx = int(np.argmin(grid.cells[..., 0]))
     dr, dc = divmod(dark_idx, grid.cols)
     lines = [
-        "PHOTO-IR v1 (Oklab perceptual telemetry; grid cols A-P rows 1-16; "
-        "cell=LLAABBFF: LL 00-99 lightness, AA 50=neutral red-green, "
-        "BB 50=neutral yellow-blue, FF texture energy)",
+        "PHOTO-IR v1 (Oklab perceptual telemetry; grid cols A-L rows 1-12; "
+        "cell=LLABF: LL 00-99 lightness, A/B 0-9 (5 neutral), F texture 0-9)",
         f"Image: {w0}x{h0}" + (f" (analysis {w}x{h})" if (w, h) != (w0, h0) else ""),
         "== Global telemetry ==",
         telemetry.to_text(),
@@ -151,15 +158,16 @@ def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM,
         "== Extremes ==",
         f"Brightest cell {cell_ref(br, bc)} token={grid.token(br, bc)}",
         f"Darkest cell {cell_ref(dr, dc)} token={grid.token(dr, dc)}",
-        "== 16x16 grid (rows 1-16 top-bottom, cols A-P left-right) ==",
-        "     " + " ".join(f"{chr(ord('A')+c):>8}" for c in range(16)),
+        "== 12x12 grid (rows 1-12 top-bottom, cols A-L left-right) ==",
+        "     " + " ".join(f"{chr(ord('A')+c):>5}" for c in range(grid.cols)),
     ]
-    for r in range(16):
-        lines.append(f"r{r+1:<2} " + " ".join(
-            f"{int(v[0]):02d}{int(v[1]):02d}{int(v[2]):02d}{int(v[3]):02d}" for v in grid.cells[r]))
+    for r in range(grid.rows):
+        lines.append(f"r{r+1:<2} " + " ".join(grid.token(r, c) for c in range(grid.cols)))
     if format == "v2":
+        grid_lines = [f"r{r+1} " + " ".join(grid.token(r, c) for c in range(grid.cols))
+                      for r in range(grid.rows)]
         text = _v2_header(w0, h0, telemetry, layers, grid, analysis.depth_separation, analysis.method) \
-            + "\n" + pack_grid_cells(grid.cells)
+            + "\n" + "\n".join(grid_lines)
     elif format == "v1":
         text = "\n".join(lines)
     else:
@@ -169,7 +177,7 @@ def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM,
 
 
 def encode_image(path_or_array, format: str = "v2") -> str:
-    """Encode an image path or gamma-sRGB array -> Photo-IR string (v2 packed default)."""
+    """Encode an image path or gamma-sRGB array -> Photo-IR string (v2 default)."""
     return compile_photo_ir(load_srgb_float32(path_or_array), format=format).text
 
 

@@ -1,6 +1,6 @@
 """Soft-mask construction + Gaussian feathering (float32, halo-aware).
 
-Scopes: ``global`` (all-ones), ``cell_B2`` / ``cell_D4-E5`` (16x16 grid cells,
+Scopes: ``global`` (all-ones), ``cell_B2`` / ``cell_D4-E5`` (12x12 grid cells, A-L/1-12,
 inclusive rectangle), or a named semantic mask from vyse_eye.layers.
 Feathering blurs the mask edge with sigma ~= feather_px/2 so local edits
 blend like a retoucher's feathered brush instead of a hard cutout.
@@ -32,8 +32,8 @@ def gaussian_blur(arr: np.ndarray, sigma: float) -> np.ndarray:
 def cell_rect_mask(shape, row0, col0, row1, col1) -> np.ndarray:
     h, w = shape[:2]
     mask = np.zeros((h, w), np.float32)
-    y0, y1 = int(row0 * h / 16), max(int((row1 + 1) * h / 16), int(row0 * h / 16) + 1)
-    x0, x1 = int(col0 * w / 16), max(int((col1 + 1) * w / 16), int(col0 * w / 16) + 1)
+    y0, y1 = int(row0 * h / 12), max(int((row1 + 1) * h / 12), int(row0 * h / 12) + 1)
+    x0, x1 = int(col0 * w / 12), max(int((col1 + 1) * w / 12), int(col0 * w / 12) + 1)
     mask[y0:y1, x0:x1] = 1.0
     return mask
 

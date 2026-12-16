@@ -1,11 +1,15 @@
-"""16x16 (and foveal 8x8) LL-AA-BB-FF perceptual grid encoder.
+"""12x12 (and foveal 8x8 zoom) LLABF perceptual grid encoder.
 
-Each cell -> 8-digit token ``LLAABBFF``:
+Each cell -> natural ASCII 5-digit token ``LLABF``:
   LL  Oklab lightness  L  [0,1]        -> 00..99   (round(L*99))
-  AA  red-green axis    a in [-.4,.4]  -> 50 + round(a*125), clipped 00..99 (50=neutral)
-  BB  yellow-blue axis  b in [-.4,.4]  -> 50 + round(b*125), clipped 00..99 (50=neutral)
-  FF  spatial-frequency energy         -> 00..99 from mean |Laplacian(L)| per cell,
-      FF = round(99 * (1 - exp(-8 * energy)))  -- smooth sky ~00, hard edge ~99.
+  A   red-green axis    a in [-.4,.4]  -> 0..9, 5=neutral (round(5 + a*12.5) clipped)
+  B   yellow-blue axis  b in [-.4,.4]  -> 0..9, 5=neutral (round(5 + b*12.5) clipped)
+  F   spatial-frequency energy         -> 0..9 from mean |Laplacian(L)| per cell,
+      F = round(9 * (1 - exp(-8 * energy)))  -- smooth sky ~0, hard edge ~9.
+
+Internally cells are kept on the 00..99 scale (LL,AA,BB,FF) for the Critic's
+FF thresholds; the *text* token quantises AA/BB/FF to single digits. Plain
+digits preserve the base model's numeric priors (no codebook packing).
 """
 from __future__ import annotations
 
@@ -15,7 +19,7 @@ import numpy as np
 
 from vyse_eye.oklab import linear_srgb_to_oklab, srgb_to_linear
 
-GRID = 16
+GRID = 12
 
 
 def _laplacian_energy(lightness: np.ndarray) -> np.ndarray:
@@ -46,7 +50,7 @@ def _cell_reduce(arr: np.ndarray, rows: int, cols: int) -> np.ndarray:
 
 
 def _quantize(lab_cells: np.ndarray, ff_cells: np.ndarray) -> np.ndarray:
-    """Mean Oklab cells + FF cells -> int array rows x cols x 4 in 00..99."""
+    """Mean Oklab cells + FF cells -> int array rows x cols x 4 in 00..99 (internal scale)."""
     ll = np.clip(np.rint(lab_cells[..., 0] * 99.0), 0, 99)
     aa = np.clip(np.rint(50.0 + lab_cells[..., 1] * 125.0), 0, 99)
     bb = np.clip(np.rint(50.0 + lab_cells[..., 2] * 125.0), 0, 99)
@@ -54,26 +58,51 @@ def _quantize(lab_cells: np.ndarray, ff_cells: np.ndarray) -> np.ndarray:
     return np.stack([ll, aa, bb, ff], axis=-1).astype(np.int32)
 
 
+def cell_token(v) -> str:
+    """Internal (LL,AA,BB,FF) 00..99 -> text LLABF (digits, 5=neutral)."""
+    ll, aa, bb, ff = (int(x) for x in v)
+    a = int(np.clip(np.rint(aa / 10.0), 0, 9))
+    b = int(np.clip(np.rint(bb / 10.0), 0, 9))
+    f = int(np.clip(np.rint(ff / 10.0), 0, 9))
+    return f"{ll:02d}{a}{b}{f}"
+
+
+def parse_token(tok: str) -> tuple[int, int, int, int]:
+    """Text LLABF -> (LL, A, B, F) with A/B/F single digits 0..9."""
+    tok = tok.strip()
+    if len(tok) != 5 or not tok.isdigit():
+        raise ValueError(f"bad LLABF token {tok!r} (expected 5 digits)")
+    return int(tok[0:2]), int(tok[2]), int(tok[3]), int(tok[4])
+
+
+def parse_token_grid(text: str) -> np.ndarray:
+    """Space-separated LLABF grid text -> (rows, cols, 4) int array of digits
+    (LL on 00..99, A/B/F on 0..9)."""
+    rows = []
+    for line in text.splitlines():
+        toks = line.split()
+        if toks and toks[0][0] == "r" and toks[0][1:2].isdigit():  # optional rN row label
+            toks = toks[1:]
+        if toks:
+            rows.append([parse_token(t) for t in toks])
+    return np.array(rows, dtype=np.int32)
+
+
 def _format_rows(cells: np.ndarray) -> str:
     lines = []
     for r in range(cells.shape[0]):
-        toks = [
-            f"{int(v[0]):02d}{int(v[1]):02d}{int(v[2]):02d}{int(v[3]):02d}"
-            for v in cells[r]
-        ]
-        lines.append(" ".join(toks))
+        lines.append(" ".join(cell_token(v) for v in cells[r]))
     return "\n".join(lines)
 
 
 @dataclass
 class GridEncoding:
-    cells: np.ndarray  # rows x cols x 4 int (LL,AA,BB,FF each 00..99)
+    cells: np.ndarray  # rows x cols x 4 int (LL,AA,BB,FF each 00..99 internal scale)
     rows: int
     cols: int
 
     def token(self, row: int, col: int) -> str:
-        v = self.cells[row, col]
-        return f"{int(v[0]):02d}{int(v[1]):02d}{int(v[2]):02d}{int(v[3]):02d}"
+        return cell_token(self.cells[row, col])
 
     def value(self, row: int, col: int) -> tuple[int, int, int, int]:
         v = self.cells[row, col]
@@ -94,7 +123,7 @@ def encode_from_oklab(oklab: np.ndarray, rows: int = GRID, cols: int = GRID) -> 
 
 
 def encode_grid(image) -> GridEncoding:
-    """Encode a path / gamma-sRGB float array / uint8 array into a 16x16 grid."""
+    """Encode a path / gamma-sRGB float array / uint8 array into a 12x12 grid."""
     from vyse_eye.image_io import load_srgb_float32
 
     srgb = load_srgb_float32(image)
@@ -103,13 +132,13 @@ def encode_grid(image) -> GridEncoding:
 
 
 def parse_cell_ref(ref: str) -> tuple[int, int]:
-    """'B2' -> (row=1, col=1); 'D4' -> (3,3). Columns A..P, rows 1..16."""
+    """'B2' -> (row=1, col=1); 'D4' -> (3,3). Columns A..L, rows 1..12."""
     ref = ref.strip().upper().lstrip("CELL_").strip()
     letter, digits = ref[0], ref[1:]
     col = ord(letter) - ord("A")
     row = int(digits) - 1
     if not (0 <= col < GRID and 0 <= row < GRID):
-        raise ValueError(f"cell ref {ref!r} outside 16x16 grid (cols A-P, rows 1-16)")
+        raise ValueError(f"cell ref {ref!r} outside 12x12 grid (cols A-L, rows 1-12)")
     return row, col
 
 
@@ -118,7 +147,7 @@ def cell_ref(row: int, col: int) -> str:
 
 
 def zoom_cell(image, row: int, col: int, subgrid: int = 8) -> GridEncoding:
-    """Native-resolution subgrid x subgrid LL-AA-BB-FF for one 16x16 cell."""
+    """Native-resolution subgrid x subgrid LLABF for one 12x12 cell."""
     from vyse_eye.image_io import load_srgb_float32
 
     srgb = load_srgb_float32(image)
@@ -130,64 +159,6 @@ def zoom_cell(image, row: int, col: int, subgrid: int = 8) -> GridEncoding:
     return encode_from_oklab(oklab, subgrid, subgrid)
 
 
-# --- Packed encoding (Photo-IR v2): 2 codebook chars per cell ----------------
-# Each cell (LL,AA,BB,FF each 00-99) packs to x = ((LL*100+AA)*100+BB)*100+FF
-# (<100^4 < 2^28), emitted as two chars: codebook[x>>14], codebook[x&0x3FFF].
-# The codebook (vyse_eye/codebook.json) holds 16384 distinct single-Qwen-token
-# characters, so a 16x16 grid costs exactly 512 tokens + 15 newlines.
-# Decode is exact (see unpack_grid_cells / tests).
-_CODEBOOK = None
-_CODEBOOK_INDEX = None
-
-
-def load_codebook() -> list:
-    global _CODEBOOK, _CODEBOOK_INDEX
-    if _CODEBOOK is None:
-        import json
-        from pathlib import Path
-        _CODEBOOK = json.loads((Path(__file__).with_name("codebook.json")).read_text(encoding="utf-8"))
-        _CODEBOOK_INDEX = {c: i for i, c in enumerate(_CODEBOOK)}
-    return _CODEBOOK
-
-
-def pack_values(*values: int) -> str:
-    """Pack integers (clamped 0..16383) as codebook chars: 1 Qwen token each."""
-    cb = load_codebook()
-    return "".join(cb[max(0, min(16383, int(v)))] for v in values)
-
-
-def unpack_values(text: str) -> list:
-    load_codebook()
-    return [_CODEBOOK_INDEX[c] for c in text]
-
-
-def pack_grid_cells(cells: np.ndarray) -> str:
-    """16x16x4 int cells -> 16 packed lines of 32 chars."""
-    cb = load_codebook()
-    rows = []
-    for r in range(cells.shape[0]):
-        row = ""
-        for c in range(cells.shape[1]):
-            LL, AA, BB, FF = (int(x) for x in cells[r, c])
-            x = ((LL * 100 + AA) * 100 + BB) * 100 + FF
-            row += cb[x >> 14] + cb[x & 0x3FFF]
-        rows.append(row)
-    return "\n".join(rows)
-
-
-def unpack_grid_cells(text: str) -> np.ndarray:
-    """Inverse of pack_grid_cells: packed text -> (16,16,4) int array. Lossless."""
-    load_codebook()
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    cells = np.zeros((len(lines), len(lines[0]) // 2, 4), dtype=np.int32)
-    for r, ln in enumerate(lines):
-        for c in range(cells.shape[1]):
-            x = (_CODEBOOK_INDEX[ln[2 * c]] << 14) | _CODEBOOK_INDEX[ln[2 * c + 1]]
-            FF = x % 100; x //= 100; BB = x % 100; x //= 100; AA = x % 100; LL = x // 100
-            cells[r, c] = (LL, AA, BB, FF)
-    return cells
-
-
 __all__ = [
     "GRID",
     "GridEncoding",
@@ -196,9 +167,7 @@ __all__ = [
     "zoom_cell",
     "parse_cell_ref",
     "cell_ref",
-    "load_codebook",
-    "pack_values",
-    "unpack_values",
-    "pack_grid_cells",
-    "unpack_grid_cells",
+    "cell_token",
+    "parse_token",
+    "parse_token_grid",
 ]

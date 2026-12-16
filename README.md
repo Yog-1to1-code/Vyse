@@ -1,7 +1,8 @@
 # Project Vyse
 
-Neuro-symbolic AI photo editing: pixels → **Photo-IR** (Oklab telemetry, 16×16
-LL-AA-BB-FF grid) → reasoning brain (Qwen3-4B LoRA, Phase 3) → deterministic
+Neuro-symbolic AI photo editing: pixels → **Photo-IR** (Oklab telemetry, 12×12
+LLABF digit grid, ~950–1100 real Qwen tokens) → reasoning brain (Qwen3-4B LoRA,
+trained on Colab/Kaggle) → deterministic
 float32 engine → physics Critic. See `ARCHITECTURE.md` for the full spec.
 
 ## Quick start (Phase 1 — runs today, no model downloads)

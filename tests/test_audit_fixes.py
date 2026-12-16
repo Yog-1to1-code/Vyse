@@ -45,5 +45,5 @@ def test_large_image_analysis_downscale():
     ir = encode_image_ir(img, format="v1")
     assert (ir.width, ir.height) == (3000, 2000)          # original dims reported
     assert "analysis 1024x682" in ir.text                 # telemetry at capped res
-    assert ir.grid.cells.shape == (16, 16, 4)
+    assert ir.grid.cells.shape == (12, 12, 4)
     assert float(ir.telemetry.zone_pct.sum()) == pytest.approx(100.0, abs=0.1)

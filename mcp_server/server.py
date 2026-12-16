@@ -35,7 +35,7 @@ def build_server():
 
     @mcp.tool()
     def zoom_cell(image_path: str, row: int, col: int) -> str:
-        """8x8 native-resolution LL-AA-BB-FF subgrid for one 16x16 cell (row/col 0-based)."""
+        """8x8 native-resolution LLABF subgrid for one 12x12 cell (row/col 0-based)."""
         return zoom_grid_cell(image_path, row, col).to_text()
 
     @mcp.tool()
