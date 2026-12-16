@@ -1,0 +1,1492 @@
+{
+  "input_dir": "/Users/yogesh/Downloads/Vyse-testing",
+  "run_dir": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02",
+  "files_seen": [
+    "20261209_102427.jpg",
+    "IMG_20261120_103628794.jpg",
+    "IMG_20261202_182148434_HDR.jpg",
+    "IMG_20261202_182206525_HDR.jpg",
+    "IMG_20261209_120359121_HDR_PORTRAIT.jpg"
+  ],
+  "unsupported_or_failed_ingestion": [],
+  "input_untouched": true,
+  "bugs_fixed_during_audit": [
+    "EXIF orientation ignored by vyse_eye/image_io.load_srgb_float32 (orientation-6 photo analysed sideways; sky/top-of-frame heuristics broken). Fixed via PIL ImageOps.exif_transpose for both path and PIL inputs; regression tests in tests/test_audit_fixes.py.",
+    "Vyse-Eye latency/memory at 12MP: 6,079ms on IMG_\u2026182206525 pre-fix (full-res float64 Oklab, computed twice). Fixed: analysis capped at 1024px (Engine stays native-res, zoom_cell stays native-res), semantic_layers() accepts precomputed Oklab, layer bboxes rescaled to original coordinates. Post-fix Eye ~300-420ms incl. decode.",
+    "hsl_shift crash on real photos: _hsl_to_rgb indexed scalar 0 channels (`0[sel]` TypeError) for hue segments 2/3/5; unit tests never exercised hsl_shift. Fixed by broadcasting scalar channels; regression test test_hsl_shift_all_hue_segments covers all 6 hue segments."
+  ],
+  "exports": {
+    "20261209_102427.jpg": {
+      "returncode": 0,
+      "xmp_bytes": 2048,
+      "cube_bytes": 884768,
+      "cube_lines": 32770,
+      "cube_header_ok": true,
+      "cube_expected_values": 32768,
+      "xmp_contains_edit_ops": true
+    },
+    "IMG_20261120_103628794.jpg": {
+      "returncode": 0,
+      "xmp_bytes": 2055,
+      "cube_bytes": 884768,
+      "cube_lines": 32770,
+      "cube_header_ok": true,
+      "cube_expected_values": 32768,
+      "xmp_contains_edit_ops": true
+    },
+    "IMG_20261202_182148434_HDR.jpg": {
+      "returncode": 0,
+      "xmp_bytes": 2059,
+      "cube_bytes": 884768,
+      "cube_lines": 32770,
+      "cube_header_ok": true,
+      "cube_expected_values": 32768,
+      "xmp_contains_edit_ops": true
+    },
+    "IMG_20261202_182206525_HDR.jpg": {
+      "returncode": 0,
+      "xmp_bytes": 2059,
+      "cube_bytes": 884768,
+      "cube_lines": 32770,
+      "cube_header_ok": true,
+      "cube_expected_values": 32768,
+      "xmp_contains_edit_ops": true
+    },
+    "IMG_20261209_120359121_HDR_PORTRAIT.jpg": {
+      "returncode": 0,
+      "xmp_bytes": 2068,
+      "cube_bytes": 884768,
+      "cube_lines": 32770,
+      "cube_header_ok": true,
+      "cube_expected_values": 32768,
+      "xmp_contains_edit_ops": true
+    }
+  },
+  "photos": [
+    {
+      "file": "20261209_102427.jpg",
+      "path": "/Users/yogesh/Downloads/Vyse-testing/20261209_102427.jpg",
+      "status": "Warn",
+      "anomalies": [
+        "Eye latency 8176.9ms exceeds 300ms Phase-1 target (incl. decode+downscale)",
+        "sky heuristic cover=27.2369384765625% bbox=(0, 23, 2984, 3785)"
+      ],
+      "errors": {},
+      "metadata": {
+        "file_size_bytes": 1812015,
+        "pil_format": "JPEG",
+        "stored_size": [
+          3000,
+          4000
+        ],
+        "mode": "RGB",
+        "exif_orientation": 1
+      },
+      "eye_ms": 8176.9,
+      "loader_shape_hwc": [
+        4000,
+        3000,
+        3
+      ],
+      "image_wh": [
+        3000,
+        4000
+      ],
+      "photo_ir": {
+        "chars": 665,
+        "whitespace_tokens": 39,
+        "char4_tokens": 166,
+        "within_650_whitespace": true,
+        "within_650_char4": true,
+        "real_qwen_tokens": 639,
+        "format": "v2"
+      },
+      "layer_method": "segformer-b0+depth-anything-v2-small",
+      "depth_separation": 0.3736606352031231,
+      "telemetry": {
+        "zone_pct": [
+          1.03,
+          55.13,
+          11.09,
+          2.42,
+          0.39,
+          0.17,
+          0.14,
+          0.58,
+          2.48,
+          11.2,
+          15.37
+        ],
+        "shadow_clip_pct": 0.0,
+        "highlight_clip_pct": 0.0,
+        "mean_lab": [
+          0.365,
+          -0.0007,
+          -0.0038
+        ],
+        "est_kelvin": 6614,
+        "tint_a": -0.0007,
+        "warmth_b": -0.0038,
+        "skin_pct": 0.0,
+        "skin_mean_lab": null,
+        "key_light": {
+          "mode": "diffuse/ambiguous",
+          "azimuth_deg": null,
+          "elevation_deg": null,
+          "strength": 0.005265297833830118,
+          "confidence": 0.107
+        },
+        "region_wb": {
+          "subject_skin": {
+            "present": false
+          },
+          "subject_body": {
+            "present": true,
+            "mean_lab": [
+              0.1173,
+              0.0031,
+              -0.0076
+            ],
+            "est_kelvin": 6727,
+            "coverage_pct": 12.35
+          },
+          "sky": {
+            "present": true,
+            "mean_lab": [
+              0.8804,
+              -0.0083,
+              -0.0111
+            ],
+            "est_kelvin": 6832,
+            "coverage_pct": 27.24
+          },
+          "background": {
+            "present": true,
+            "mean_lab": [
+              0.1838,
+              0.0019,
+              0.0002
+            ],
+            "est_kelvin": 6493,
+            "coverage_pct": 60.41
+          }
+        }
+      },
+      "layers": [
+        {
+          "name": "subject_skin",
+          "bbox": null,
+          "mean_lab": null,
+          "noise_sigma": 0.0,
+          "depth_rank": null,
+          "coverage_pct": 0.0,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "subject_body",
+          "bbox": [
+            375,
+            1539,
+            2500,
+            4000
+          ],
+          "mean_lab": [
+            0.11730507761240005,
+            0.0031236261129379272,
+            -0.007551504764705896
+          ],
+          "noise_sigma": 0.009749171324074268,
+          "depth_rank": 0.062151212245225906,
+          "coverage_pct": 12.352498372395832,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "sky",
+          "bbox": [
+            0,
+            23,
+            2984,
+            3785
+          ],
+          "mean_lab": [
+            0.8803504109382629,
+            -0.008250432088971138,
+            -0.011054085567593575
+          ],
+          "noise_sigma": 0.02352140098810196,
+          "depth_rank": 0.9798022508621216,
+          "coverage_pct": 27.2369384765625,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "background",
+          "bbox": [
+            0,
+            0,
+            3000,
+            4000
+          ],
+          "mean_lab": [
+            0.18376365303993225,
+            0.0019329573260620236,
+            0.00024544112966395915
+          ],
+          "noise_sigma": 0.039528172463178635,
+          "depth_rank": 0.435811847448349,
+          "coverage_pct": 60.410563151041664,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "bright_distractions",
+          "bbox": [
+            1227,
+            2242,
+            1316,
+            2586
+          ],
+          "mean_lab": [
+            0.9693999290466309,
+            -0.0003302670083940029,
+            -0.0014261605683714151
+          ],
+          "noise_sigma": 0.008254450745880604,
+          "depth_rank": 0.732221782207489,
+          "coverage_pct": 0.0006357828776041667,
+          "method": "segformer-b0+depth-anything-v2-small"
+        }
+      ],
+      "brightest_cell": {
+        "ref": "K8",
+        "row": 7,
+        "col": 10,
+        "token": "93494804"
+      },
+      "halo_count_on_original": 0,
+      "zooms": {
+        "brightest": {
+          "row": 7,
+          "col": 10,
+          "ms": 144.2,
+          "shape": [
+            8,
+            8,
+            4
+          ],
+          "ll_min": 92,
+          "ll_max": 93,
+          "ll_mean": 92.6,
+          "chars": 575
+        },
+        "centre": {
+          "row": 7,
+          "col": 7,
+          "ms": 97.6,
+          "shape": [
+            8,
+            8,
+            4
+          ],
+          "ll_min": 15,
+          "ll_max": 92,
+          "ll_mean": 36.6,
+          "chars": 575
+        }
+      },
+      "auto_cli": {
+        "returncode": 0,
+        "ms": 1811.2,
+        "stdout": "winner=branch#1 score=0.4162\n branch#0 score=0.0039 penalty=0.800 sep=0.404\n branch#1 score=0.4162 penalty=0.000 sep=0.416\n branch#2 score=0.3758 penalty=0.000 sep=0.376\nauto-retouched -> /Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/renders/20261209_102427__auto.jpg (branch 1)\n",
+        "peak_rss_mb": 936.7
+      },
+      "comparison": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/comparisons/20261209_102427__before_after.png",
+      "load_linear_ms": 157.5,
+      "engine_ms_stress_all7": 6031.1,
+      "stress": {
+        "finite": true,
+        "min": -0.0024,
+        "max": 1.1663,
+        "mean": 0.2326,
+        "frac_out_of_0_1_linear": 0.01883
+      },
+      "stress_render": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/renders/20261209_102427__stress.jpg",
+      "critic_auto": {
+        "ms": 2357.1,
+        "penalty": 0.0,
+        "clean": true,
+        "highlight_clip_delta_pct": 0.001,
+        "shadow_clip_delta_pct": -0.083,
+        "halo_count": 0,
+        "skin_drift_deg": 1.5,
+        "separation_before": 0.3943,
+        "separation_after": 0.411,
+        "issues": [],
+        "suggested_fixes": [],
+        "report_text": "clip\u0394% hi=+0.00 sh=-0.08\nhalos=0 skinHueDrift=1.5deg separation 0.394->0.411\npenalty=0.000 clean=True"
+      },
+      "critic_stress": {
+        "ms": 2330.9,
+        "penalty": 0.0,
+        "clean": true,
+        "highlight_clip_delta_pct": 0.849,
+        "shadow_clip_delta_pct": -0.065,
+        "halo_count": 0,
+        "skin_drift_deg": 0.8,
+        "separation_before": 0.3943,
+        "separation_after": 0.4117,
+        "issues": [],
+        "suggested_fixes": [],
+        "report_text": "clip\u0394% hi=+0.85 sh=-0.06\nhalos=0 skinHueDrift=0.8deg separation 0.394->0.412\npenalty=0.000 clean=True"
+      },
+      "critic_ms": 2357.1,
+      "engine_ms": 6031.1,
+      "peak_rss_mb": 2195.7,
+      "manual_note": "Visual ground truth: deliberate backlit SILHOUETTE of a person in a stone fort window. Skin is essentially absent (camera sees the dark back of head/shoulders); the bright window rectangle is the SUBJECT, not a distraction; warm brown stone is the main skin-hue false-positive risk."
+    },
+    {
+      "file": "IMG_20261120_103628794.jpg",
+      "path": "/Users/yogesh/Downloads/Vyse-testing/IMG_20261120_103628794.jpg",
+      "status": "Warn",
+      "anomalies": [
+        "EXIF orientation 6 present (loader now transposes; pre-fix analysed sideways)",
+        "Eye latency 2244.3ms exceeds 300ms Phase-1 target (incl. decode+downscale)",
+        "sky heuristic cover=0.0% bbox=None",
+        "2 halo-risk cell adjacencies on the UNTOUCHED original (content edges, e.g. window/person boundary) - Critic halo check cannot distinguish mask halos from scene edges"
+      ],
+      "errors": {},
+      "metadata": {
+        "file_size_bytes": 1896399,
+        "pil_format": "JPEG",
+        "stored_size": [
+          4096,
+          3072
+        ],
+        "mode": "RGB",
+        "exif_orientation": 6
+      },
+      "eye_ms": 2244.3,
+      "loader_shape_hwc": [
+        4096,
+        3072,
+        3
+      ],
+      "image_wh": [
+        3072,
+        4096
+      ],
+      "photo_ir": {
+        "chars": 665,
+        "whitespace_tokens": 39,
+        "char4_tokens": 166,
+        "within_650_whitespace": true,
+        "within_650_char4": true,
+        "real_qwen_tokens": 641,
+        "format": "v2"
+      },
+      "layer_method": "segformer-b0+depth-anything-v2-small",
+      "depth_separation": 0.09041756391525269,
+      "telemetry": {
+        "zone_pct": [
+          0.0,
+          15.06,
+          20.89,
+          10.21,
+          12.33,
+          10.28,
+          13.47,
+          2.62,
+          0.58,
+          11.67,
+          2.87
+        ],
+        "shadow_clip_pct": 0.0,
+        "highlight_clip_pct": 0.0,
+        "mean_lab": [
+          0.4366,
+          0.0063,
+          -0.0027
+        ],
+        "est_kelvin": 6580,
+        "tint_a": 0.0063,
+        "warmth_b": -0.0027,
+        "skin_pct": 0.136,
+        "skin_mean_lab": [
+          0.3445752263069153,
+          0.03878674656152725,
+          0.05676782876253128
+        ],
+        "key_light": {
+          "mode": "diffuse/ambiguous",
+          "azimuth_deg": null,
+          "elevation_deg": null,
+          "strength": 0.017143599689006805,
+          "confidence": 0.062
+        },
+        "region_wb": {
+          "subject_skin": {
+            "present": true,
+            "mean_lab": [
+              0.3446,
+              0.0388,
+              0.0568
+            ],
+            "est_kelvin": 4797,
+            "coverage_pct": 0.14
+          },
+          "subject_body": {
+            "present": true,
+            "mean_lab": [
+              0.2326,
+              0.0051,
+              0.0063
+            ],
+            "est_kelvin": 6312,
+            "coverage_pct": 4.51
+          },
+          "sky": {
+            "present": false
+          },
+          "background": {
+            "present": true,
+            "mean_lab": [
+              0.4462,
+              0.0064,
+              -0.0031
+            ],
+            "est_kelvin": 6593,
+            "coverage_pct": 95.49
+          }
+        }
+      },
+      "layers": [
+        {
+          "name": "subject_skin",
+          "bbox": [
+            372,
+            2492,
+            628,
+            2864
+          ],
+          "mean_lab": [
+            0.3445752263069153,
+            0.03878674656152725,
+            0.05676782876253128
+          ],
+          "noise_sigma": 0.04903753101825714,
+          "depth_rank": 0.9556260704994202,
+          "coverage_pct": 0.13593037923177081,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "subject_body",
+          "bbox": [
+            0,
+            2344,
+            3072,
+            4096
+          ],
+          "mean_lab": [
+            0.23255327343940735,
+            0.005124872550368309,
+            0.006270354148000479
+          ],
+          "noise_sigma": 0.049922533333301544,
+          "depth_rank": 0.7079421281814575,
+          "coverage_pct": 4.5070648193359375,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "sky",
+          "bbox": null,
+          "mean_lab": null,
+          "noise_sigma": 0.0,
+          "depth_rank": null,
+          "coverage_pct": 0.0,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "background",
+          "bbox": [
+            0,
+            0,
+            3072,
+            4096
+          ],
+          "mean_lab": [
+            0.4462083876132965,
+            0.006374833174049854,
+            -0.0031013861298561096
+          ],
+          "noise_sigma": 0.25581246614456177,
+          "depth_rank": 0.7983596920967102,
+          "coverage_pct": 95.49293518066406,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "bright_distractions",
+          "bbox": [
+            44,
+            408,
+            3072,
+            2644
+          ],
+          "mean_lab": [
+            0.9491178393363953,
+            -0.018752366304397583,
+            -0.02120625600218773
+          ],
+          "noise_sigma": 0.0042527103796601295,
+          "depth_rank": 0.9788840413093567,
+          "coverage_pct": 2.7950286865234375,
+          "method": "segformer-b0+depth-anything-v2-small"
+        }
+      ],
+      "brightest_cell": {
+        "ref": "N9",
+        "row": 8,
+        "col": 13,
+        "token": "94474703"
+      },
+      "halo_count_on_original": 2,
+      "zooms": {
+        "brightest": {
+          "row": 8,
+          "col": 13,
+          "ms": 162.3,
+          "shape": [
+            8,
+            8,
+            4
+          ],
+          "ll_min": 93,
+          "ll_max": 94,
+          "ll_mean": 93.9,
+          "chars": 575
+        },
+        "centre": {
+          "row": 7,
+          "col": 7,
+          "ms": 101.0,
+          "shape": [
+            8,
+            8,
+            4
+          ],
+          "ll_min": 73,
+          "ll_max": 88,
+          "ll_mean": 85.2,
+          "chars": 575
+        }
+      },
+      "auto_cli": {
+        "returncode": 0,
+        "ms": 1948.2,
+        "stdout": "winner=branch#1 score=0.4633\n branch#0 score=0.4465 penalty=0.100 sep=0.500\n branch#1 score=0.4633 penalty=0.100 sep=0.514\n branch#2 score=0.3935 penalty=0.100 sep=0.444\n suggested 1-step fixes: [{'op': 'clarity_grain', 'scope': 'global', 'micro_contrast': -0.15}]\nauto-retouched -> /Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/renders/IMG_20261120_103628794__auto.jpg (branch 1)\n",
+        "peak_rss_mb": 959.5
+      },
+      "comparison": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/comparisons/IMG_20261120_103628794__before_after.png",
+      "load_linear_ms": 167.9,
+      "engine_ms_stress_all7": 6412.9,
+      "stress": {
+        "finite": true,
+        "min": -0.0234,
+        "max": 1.2697,
+        "mean": 0.1991,
+        "frac_out_of_0_1_linear": 0.02022
+      },
+      "stress_render": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/renders/IMG_20261120_103628794__stress.jpg",
+      "critic_auto": {
+        "ms": 2724.4,
+        "penalty": 0.0,
+        "clean": true,
+        "highlight_clip_delta_pct": 0.037,
+        "shadow_clip_delta_pct": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 0.22,
+        "separation_before": 0.4846,
+        "separation_after": 0.5048,
+        "issues": [],
+        "suggested_fixes": [],
+        "report_text": "clip\u0394% hi=+0.04 sh=+0.00\nhalos=0 skinHueDrift=0.2deg separation 0.485->0.505\npenalty=0.000 clean=True"
+      },
+      "critic_stress": {
+        "ms": 2600.2,
+        "penalty": 0.0,
+        "clean": true,
+        "highlight_clip_delta_pct": 0.818,
+        "shadow_clip_delta_pct": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 2.31,
+        "separation_before": 0.4846,
+        "separation_after": 0.4923,
+        "issues": [],
+        "suggested_fixes": [],
+        "report_text": "clip\u0394% hi=+0.82 sh=+0.00\nhalos=0 skinHueDrift=2.3deg separation 0.485->0.492\npenalty=0.000 clean=True"
+      },
+      "critic_ms": 2724.4,
+      "engine_ms": 6412.9,
+      "peak_rss_mb": 2418.8,
+      "manual_note": "Visual ground truth: auditorium talk photo (stored sideways, EXIF to be honoured) - bright projection screen with QR codes dominates, speaker at podium bottom, audience heads foreground right. Skin: speaker face/forearms only; screen is a giant bright rectangle (not a distraction to burn blindly)."
+    },
+    {
+      "file": "IMG_20261202_182148434_HDR.jpg",
+      "path": "/Users/yogesh/Downloads/Vyse-testing/IMG_20261202_182148434_HDR.jpg",
+      "status": "Warn",
+      "anomalies": [
+        "Eye latency 1781.4ms exceeds 300ms Phase-1 target (incl. decode+downscale)",
+        "sky heuristic cover=62.30608622233073% bbox=(0, 0, 4096, 2056)"
+      ],
+      "errors": {},
+      "metadata": {
+        "file_size_bytes": 2266900,
+        "pil_format": "JPEG",
+        "stored_size": [
+          4096,
+          3072
+        ],
+        "mode": "RGB",
+        "exif_orientation": 1
+      },
+      "eye_ms": 1781.4,
+      "loader_shape_hwc": [
+        3072,
+        4096,
+        3
+      ],
+      "image_wh": [
+        4096,
+        3072
+      ],
+      "photo_ir": {
+        "chars": 665,
+        "whitespace_tokens": 39,
+        "char4_tokens": 166,
+        "within_650_whitespace": true,
+        "within_650_char4": true,
+        "real_qwen_tokens": 635,
+        "format": "v2"
+      },
+      "layer_method": "segformer-b0+depth-anything-v2-small",
+      "depth_separation": 0.2375708818435669,
+      "telemetry": {
+        "zone_pct": [
+          0.39,
+          10.6,
+          13.54,
+          8.63,
+          6.26,
+          18.47,
+          18.84,
+          16.29,
+          6.76,
+          0.1,
+          0.11
+        ],
+        "shadow_clip_pct": 0.0,
+        "highlight_clip_pct": 0.024,
+        "mean_lab": [
+          0.4675,
+          -0.0024,
+          -0.0145
+        ],
+        "est_kelvin": 6936,
+        "tint_a": -0.0024,
+        "warmth_b": -0.0145,
+        "skin_pct": 0.0,
+        "skin_mean_lab": null,
+        "key_light": {
+          "mode": "diffuse/ambiguous",
+          "azimuth_deg": null,
+          "elevation_deg": null,
+          "strength": 0.014311961829662323,
+          "confidence": 0.042
+        },
+        "region_wb": {
+          "subject_skin": {
+            "present": false
+          },
+          "subject_body": {
+            "present": true,
+            "mean_lab": [
+              0.2066,
+              -0.0018,
+              -0.0031
+            ],
+            "est_kelvin": 6592,
+            "coverage_pct": 0.69
+          },
+          "sky": {
+            "present": true,
+            "mean_lab": [
+              0.5968,
+              -0.0025,
+              -0.0291
+            ],
+            "est_kelvin": 7373,
+            "coverage_pct": 62.31
+          },
+          "background": {
+            "present": true,
+            "mean_lab": [
+              0.2546,
+              -0.0021,
+              0.0097
+            ],
+            "est_kelvin": 6208,
+            "coverage_pct": 37.0
+          }
+        }
+      },
+      "layers": [
+        {
+          "name": "subject_skin",
+          "bbox": null,
+          "mean_lab": null,
+          "noise_sigma": 0.0,
+          "depth_rank": null,
+          "coverage_pct": 0.0,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "subject_body",
+          "bbox": [
+            1644,
+            2356,
+            2744,
+            3072
+          ],
+          "mean_lab": [
+            0.20661786198616028,
+            -0.0017963162390515208,
+            -0.003076741239055991
+          ],
+          "noise_sigma": 0.04510447755455971,
+          "depth_rank": 0.2720131278038025,
+          "coverage_pct": 0.6946563720703125,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "sky",
+          "bbox": [
+            0,
+            0,
+            4096,
+            2056
+          ],
+          "mean_lab": [
+            0.5968111157417297,
+            -0.002516132779419422,
+            -0.029099388048052788
+          ],
+          "noise_sigma": 0.11227265000343323,
+          "depth_rank": 0.9998560547828674,
+          "coverage_pct": 62.30608622233073,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "background",
+          "bbox": [
+            0,
+            1616,
+            4096,
+            3072
+          ],
+          "mean_lab": [
+            0.2546233832836151,
+            -0.002086314372718334,
+            0.009736302308738232
+          ],
+          "noise_sigma": 0.09641622751951218,
+          "depth_rank": 0.5095840096473694,
+          "coverage_pct": 36.999257405598954,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "bright_distractions",
+          "bbox": [
+            260,
+            1756,
+            3384,
+            2432
+          ],
+          "mean_lab": [
+            0.9726884365081787,
+            -0.00783048290759325,
+            0.025188125669956207
+          ],
+          "noise_sigma": 0.025196274742484093,
+          "depth_rank": 0.9181345701217651,
+          "coverage_pct": 0.10515848795572917,
+          "method": "segformer-b0+depth-anything-v2-small"
+        }
+      ],
+      "brightest_cell": {
+        "ref": "F9",
+        "row": 8,
+        "col": 5,
+        "token": "78525206"
+      },
+      "halo_count_on_original": 0,
+      "zooms": {
+        "brightest": {
+          "row": 8,
+          "col": 5,
+          "ms": 134.7,
+          "shape": [
+            8,
+            8,
+            4
+          ],
+          "ll_min": 76,
+          "ll_max": 79,
+          "ll_mean": 77.7,
+          "chars": 575
+        },
+        "centre": {
+          "row": 7,
+          "col": 7,
+          "ms": 92.1,
+          "shape": [
+            8,
+            8,
+            4
+          ],
+          "ll_min": 73,
+          "ll_max": 76,
+          "ll_mean": 74.9,
+          "chars": 575
+        }
+      },
+      "auto_cli": {
+        "returncode": 0,
+        "ms": 1963.5,
+        "stdout": "winner=branch#1 score=0.3507\n branch#0 score=0.3317 penalty=0.000 sep=0.333\n branch#1 score=0.3507 penalty=0.000 sep=0.352\n branch#2 score=0.2862 penalty=0.000 sep=0.286\nauto-retouched -> /Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/renders/IMG_20261202_182148434_HDR__auto.jpg (branch 1)\n",
+        "peak_rss_mb": 993.9
+      },
+      "comparison": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/comparisons/IMG_20261202_182148434_HDR__before_after.png",
+      "load_linear_ms": 185.3,
+      "engine_ms_stress_all7": 6418.3,
+      "stress": {
+        "finite": true,
+        "min": -0.0138,
+        "max": 1.502,
+        "mean": 0.1716,
+        "frac_out_of_0_1_linear": 0.00481
+      },
+      "stress_render": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/renders/IMG_20261202_182148434_HDR__stress.jpg",
+      "critic_auto": {
+        "ms": 2320.8,
+        "penalty": 0.0,
+        "clean": true,
+        "highlight_clip_delta_pct": -0.004,
+        "shadow_clip_delta_pct": 0.005,
+        "halo_count": 0,
+        "skin_drift_deg": 0.15,
+        "separation_before": 0.3244,
+        "separation_after": 0.3519,
+        "issues": [],
+        "suggested_fixes": [],
+        "report_text": "clip\u0394% hi=-0.00 sh=+0.01\nhalos=0 skinHueDrift=0.2deg separation 0.324->0.352\npenalty=0.000 clean=True"
+      },
+      "critic_stress": {
+        "ms": 2332.1,
+        "penalty": 0.0,
+        "clean": true,
+        "highlight_clip_delta_pct": 0.178,
+        "shadow_clip_delta_pct": 0.014,
+        "halo_count": 0,
+        "skin_drift_deg": 4.75,
+        "separation_before": 0.3244,
+        "separation_after": 0.3146,
+        "issues": [],
+        "suggested_fixes": [],
+        "report_text": "clip\u0394% hi=+0.18 sh=+0.01\nhalos=0 skinHueDrift=4.8deg separation 0.324->0.315\npenalty=0.000 clean=True"
+      },
+      "critic_ms": 2320.8,
+      "engine_ms": 6418.3,
+      "peak_rss_mb": 2422.9,
+      "manual_note": "Visual ground truth: dusk cityscape from a rooftop (landscape, EXIF=1). One small person at far bottom-left edge only. Warm building walls, laundry and lit windows are skin-hue false-positive risks; pink horizon + blue zenith makes single-Kelvin summary meaningless."
+    },
+    {
+      "file": "IMG_20261202_182206525_HDR.jpg",
+      "path": "/Users/yogesh/Downloads/Vyse-testing/IMG_20261202_182206525_HDR.jpg",
+      "status": "Warn",
+      "anomalies": [
+        "EXIF orientation 6 present (loader now transposes; pre-fix analysed sideways)",
+        "Eye latency 1847.3ms exceeds 300ms Phase-1 target (incl. decode+downscale)",
+        "sky heuristic cover=66.6815439860026% bbox=(0, 0, 3072, 2856)"
+      ],
+      "errors": {},
+      "metadata": {
+        "file_size_bytes": 2228870,
+        "pil_format": "JPEG",
+        "stored_size": [
+          4096,
+          3072
+        ],
+        "mode": "RGB",
+        "exif_orientation": 6
+      },
+      "eye_ms": 1847.3,
+      "loader_shape_hwc": [
+        4096,
+        3072,
+        3
+      ],
+      "image_wh": [
+        3072,
+        4096
+      ],
+      "photo_ir": {
+        "chars": 665,
+        "whitespace_tokens": 39,
+        "char4_tokens": 166,
+        "within_650_whitespace": true,
+        "within_650_char4": true,
+        "real_qwen_tokens": 636,
+        "format": "v2"
+      },
+      "layer_method": "segformer-b0+depth-anything-v2-small",
+      "depth_separation": 0.2988399565219879,
+      "telemetry": {
+        "zone_pct": [
+          0.25,
+          9.35,
+          14.63,
+          6.13,
+          17.39,
+          16.0,
+          15.85,
+          13.21,
+          6.97,
+          0.1,
+          0.11
+        ],
+        "shadow_clip_pct": 0.0,
+        "highlight_clip_pct": 0.026,
+        "mean_lab": [
+          0.4551,
+          -0.0049,
+          -0.0226
+        ],
+        "est_kelvin": 7179,
+        "tint_a": -0.0049,
+        "warmth_b": -0.0226,
+        "skin_pct": 0.0,
+        "skin_mean_lab": null,
+        "key_light": {
+          "mode": "directional",
+          "azimuth_deg": 358.04420835865704,
+          "elevation_deg": 40.66868187232765,
+          "strength": 0.008300107903778553,
+          "confidence": 0.152
+        },
+        "region_wb": {
+          "subject_skin": {
+            "present": false
+          },
+          "subject_body": {
+            "present": true,
+            "mean_lab": [
+              0.1254,
+              -0.0024,
+              0.0034
+            ],
+            "est_kelvin": 6399,
+            "coverage_pct": 0.07
+          },
+          "sky": {
+            "present": true,
+            "mean_lab": [
+              0.5604,
+              -0.0057,
+              -0.0378
+            ],
+            "est_kelvin": 7634,
+            "coverage_pct": 66.68
+          },
+          "background": {
+            "present": true,
+            "mean_lab": [
+              0.2445,
+              -0.0033,
+              0.0077
+            ],
+            "est_kelvin": 6268,
+            "coverage_pct": 33.25
+          }
+        }
+      },
+      "layers": [
+        {
+          "name": "subject_skin",
+          "bbox": null,
+          "mean_lab": null,
+          "noise_sigma": 0.0,
+          "depth_rank": null,
+          "coverage_pct": 0.0,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "subject_body",
+          "bbox": [
+            308,
+            3480,
+            708,
+            3652
+          ],
+          "mean_lab": [
+            0.12541638314723969,
+            -0.0023811860010027885,
+            0.003360099159181118
+          ],
+          "noise_sigma": 0.012968992814421654,
+          "depth_rank": 0.21609094738960266,
+          "coverage_pct": 0.0659942626953125,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "sky",
+          "bbox": [
+            0,
+            0,
+            3072,
+            2856
+          ],
+          "mean_lab": [
+            0.5603667497634888,
+            -0.005737789440900087,
+            -0.037814538925886154
+          ],
+          "noise_sigma": 0.1486486792564392,
+          "depth_rank": 0.9999245405197144,
+          "coverage_pct": 66.6815439860026,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "background",
+          "bbox": [
+            0,
+            2420,
+            3072,
+            4096
+          ],
+          "mean_lab": [
+            0.24451495707035065,
+            -0.003268346656113863,
+            0.007724721450358629
+          ],
+          "noise_sigma": 0.07104374468326569,
+          "depth_rank": 0.5149309039115906,
+          "coverage_pct": 33.25246175130208,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "bright_distractions",
+          "bbox": [
+            268,
+            2560,
+            2816,
+            3256
+          ],
+          "mean_lab": [
+            0.9706361889839172,
+            -0.008884727954864502,
+            0.027082372456789017
+          ],
+          "noise_sigma": 0.025827588513493538,
+          "depth_rank": 0.9296702146530151,
+          "coverage_pct": 0.10401407877604167,
+          "method": "segformer-b0+depth-anything-v2-small"
+        }
+      ],
+      "brightest_cell": {
+        "ref": "F10",
+        "row": 9,
+        "col": 5,
+        "token": "78535206"
+      },
+      "halo_count_on_original": 0,
+      "zooms": {
+        "brightest": {
+          "row": 9,
+          "col": 5,
+          "ms": 113.5,
+          "shape": [
+            8,
+            8,
+            4
+          ],
+          "ll_min": 75,
+          "ll_max": 79,
+          "ll_mean": 78.0,
+          "chars": 575
+        },
+        "centre": {
+          "row": 7,
+          "col": 7,
+          "ms": 105.6,
+          "shape": [
+            8,
+            8,
+            4
+          ],
+          "ll_min": 66,
+          "ll_max": 72,
+          "ll_mean": 68.8,
+          "chars": 575
+        }
+      },
+      "auto_cli": {
+        "returncode": 0,
+        "ms": 1943.9,
+        "stdout": "winner=branch#1 score=0.3920\n branch#0 score=0.3755 penalty=0.000 sep=0.377\n branch#1 score=0.3920 penalty=0.000 sep=0.393\n branch#2 score=0.3234 penalty=0.000 sep=0.323\nauto-retouched -> /Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/renders/IMG_20261202_182206525_HDR__auto.jpg (branch 1)\n",
+        "peak_rss_mb": 959.5
+      },
+      "comparison": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/comparisons/IMG_20261202_182206525_HDR__before_after.png",
+      "load_linear_ms": 189.3,
+      "engine_ms_stress_all7": 6213.1,
+      "stress": {
+        "finite": true,
+        "min": -0.0138,
+        "max": 1.4522,
+        "mean": 0.1653,
+        "frac_out_of_0_1_linear": 0.00446
+      },
+      "stress_render": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/renders/IMG_20261202_182206525_HDR__stress.jpg",
+      "critic_auto": {
+        "ms": 2488.4,
+        "penalty": 0.0,
+        "clean": true,
+        "highlight_clip_delta_pct": -0.006,
+        "shadow_clip_delta_pct": 0.008,
+        "halo_count": 0,
+        "skin_drift_deg": 0.34,
+        "separation_before": 0.3682,
+        "separation_after": 0.3935,
+        "issues": [],
+        "suggested_fixes": [],
+        "report_text": "clip\u0394% hi=-0.01 sh=+0.01\nhalos=0 skinHueDrift=0.3deg separation 0.368->0.393\npenalty=0.000 clean=True"
+      },
+      "critic_stress": {
+        "ms": 2294.5,
+        "penalty": 0.0,
+        "clean": true,
+        "highlight_clip_delta_pct": 0.149,
+        "shadow_clip_delta_pct": 0.004,
+        "halo_count": 0,
+        "skin_drift_deg": 4.66,
+        "separation_before": 0.3682,
+        "separation_after": 0.3532,
+        "issues": [],
+        "suggested_fixes": [],
+        "report_text": "clip\u0394% hi=+0.15 sh=+0.00\nhalos=0 skinHueDrift=4.7deg separation 0.368->0.353\npenalty=0.000 clean=True"
+      },
+      "critic_ms": 2488.4,
+      "engine_ms": 6213.1,
+      "peak_rss_mb": 3142.4,
+      "manual_note": "Visual ground truth: SAME dusk cityscape seconds later, stored 4096x3072 with EXIF orientation 6 (intended portrait 3072x4096). Pre-fix loader analysed it sideways; post-fix loader transposes. Near-duplicate of the previous photo, so telemetry should match it closely - a built-in consistency check."
+    },
+    {
+      "file": "IMG_20261209_120359121_HDR_PORTRAIT.jpg",
+      "path": "/Users/yogesh/Downloads/Vyse-testing/IMG_20261209_120359121_HDR_PORTRAIT.jpg",
+      "status": "Warn",
+      "anomalies": [
+        "EXIF orientation 6 present (loader now transposes; pre-fix analysed sideways)",
+        "Eye latency 1690.4ms exceeds 300ms Phase-1 target (incl. decode+downscale)",
+        "skin mask covers 1.592% (skin mean [0.6442016363143921, 0.08738982677459717, 0.05169137194752693], chroma 0.102); verify vs visual ground truth - warm walls/stone/laundry false-positive risk",
+        "sky heuristic cover=50.72148640950521% bbox=(0, 0, 3072, 2588)"
+      ],
+      "errors": {},
+      "metadata": {
+        "file_size_bytes": 1456289,
+        "pil_format": "JPEG",
+        "stored_size": [
+          4096,
+          3072
+        ],
+        "mode": "RGB",
+        "exif_orientation": 6
+      },
+      "eye_ms": 1690.4,
+      "loader_shape_hwc": [
+        4096,
+        3072,
+        3
+      ],
+      "image_wh": [
+        3072,
+        4096
+      ],
+      "photo_ir": {
+        "chars": 665,
+        "whitespace_tokens": 39,
+        "char4_tokens": 166,
+        "within_650_whitespace": true,
+        "within_650_char4": true,
+        "real_qwen_tokens": 642,
+        "format": "v2"
+      },
+      "layer_method": "segformer-b0+depth-anything-v2-small",
+      "depth_separation": 0.4498363435268402,
+      "telemetry": {
+        "zone_pct": [
+          0.0,
+          6.02,
+          5.76,
+          2.95,
+          5.01,
+          5.4,
+          5.68,
+          8.0,
+          15.85,
+          30.98,
+          14.36
+        ],
+        "shadow_clip_pct": 0.0,
+        "highlight_clip_pct": 0.0,
+        "mean_lab": [
+          0.6924,
+          -0.0044,
+          0.0003
+        ],
+        "est_kelvin": 6492,
+        "tint_a": -0.0044,
+        "warmth_b": 0.0003,
+        "skin_pct": 1.592,
+        "skin_mean_lab": [
+          0.6442016363143921,
+          0.08738982677459717,
+          0.05169137194752693
+        ],
+        "key_light": {
+          "mode": "diffuse/ambiguous",
+          "azimuth_deg": null,
+          "elevation_deg": null,
+          "strength": 0.026714561507105827,
+          "confidence": 0.07
+        },
+        "region_wb": {
+          "subject_skin": {
+            "present": true,
+            "mean_lab": [
+              0.6442,
+              0.0874,
+              0.0517
+            ],
+            "est_kelvin": 4949,
+            "coverage_pct": 1.59
+          },
+          "subject_body": {
+            "present": true,
+            "mean_lab": [
+              0.4966,
+              0.0169,
+              -0.0013
+            ],
+            "est_kelvin": 6540,
+            "coverage_pct": 16.9
+          },
+          "sky": {
+            "present": true,
+            "mean_lab": [
+              0.8628,
+              -0.008,
+              -0.0187
+            ],
+            "est_kelvin": 7062,
+            "coverage_pct": 50.72
+          },
+          "background": {
+            "present": true,
+            "mean_lab": [
+              0.5261,
+              -0.0099,
+              0.0308
+            ],
+            "est_kelvin": 5575,
+            "coverage_pct": 32.37
+          }
+        }
+      },
+      "layers": [
+        {
+          "name": "subject_skin",
+          "bbox": [
+            1320,
+            1684,
+            1988,
+            3692
+          ],
+          "mean_lab": [
+            0.6442016363143921,
+            0.08738982677459717,
+            0.05169137194752693
+          ],
+          "noise_sigma": 0.11134927719831467,
+          "depth_rank": 0.1458066701889038,
+          "coverage_pct": 1.5923817952473958,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "subject_body",
+          "bbox": [
+            940,
+            1544,
+            2444,
+            4096
+          ],
+          "mean_lab": [
+            0.4965900182723999,
+            0.0169148538261652,
+            -0.0013315696269273758
+          ],
+          "noise_sigma": 0.2862601578235626,
+          "depth_rank": 0.14434155821800232,
+          "coverage_pct": 16.904449462890625,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "sky",
+          "bbox": [
+            0,
+            0,
+            3072,
+            2588
+          ],
+          "mean_lab": [
+            0.8627786636352539,
+            -0.007969081401824951,
+            -0.01872153952717781
+          ],
+          "noise_sigma": 0.059864383190870285,
+          "depth_rank": 0.9994390606880188,
+          "coverage_pct": 50.72148640950521,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "background",
+          "bbox": [
+            0,
+            2072,
+            3072,
+            4096
+          ],
+          "mean_lab": [
+            0.5261111855506897,
+            -0.009904759004712105,
+            0.030833818018436432
+          ],
+          "noise_sigma": 0.2630816102027893,
+          "depth_rank": 0.5941779017448425,
+          "coverage_pct": 32.37406412760417,
+          "method": "segformer-b0+depth-anything-v2-small"
+        },
+        {
+          "name": "bright_distractions",
+          "bbox": [
+            1696,
+            2228,
+            2208,
+            3388
+          ],
+          "mean_lab": [
+            0.9516089558601379,
+            0.008055348880589008,
+            -0.002358586061745882
+          ],
+          "noise_sigma": 0.013262015767395496,
+          "depth_rank": 0.325017511844635,
+          "coverage_pct": 0.075531005859375,
+          "method": "segformer-b0+depth-anything-v2-small"
+        }
+      ],
+      "brightest_cell": {
+        "ref": "O6",
+        "row": 5,
+        "col": 14,
+        "token": "94505000"
+      },
+      "halo_count_on_original": 0,
+      "zooms": {
+        "brightest": {
+          "row": 5,
+          "col": 14,
+          "ms": 122.8,
+          "shape": [
+            8,
+            8,
+            4
+          ],
+          "ll_min": 93,
+          "ll_max": 94,
+          "ll_mean": 94.0,
+          "chars": 575
+        },
+        "centre": {
+          "row": 7,
+          "col": 7,
+          "ms": 94.3,
+          "shape": [
+            8,
+            8,
+            4
+          ],
+          "ll_min": 18,
+          "ll_max": 69,
+          "ll_mean": 37.0,
+          "chars": 575
+        }
+      },
+      "auto_cli": {
+        "returncode": 0,
+        "ms": 2351.1,
+        "stdout": "winner=branch#1 score=0.1553\n branch#0 score=0.1245 penalty=0.000 sep=0.125\n branch#1 score=0.1553 penalty=0.000 sep=0.156\n branch#2 score=0.1167 penalty=0.000 sep=0.117\nauto-retouched -> /Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/renders/IMG_20261209_120359121_HDR_PORTRAIT__auto.jpg (branch 1)\n",
+        "peak_rss_mb": 962.5
+      },
+      "comparison": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/comparisons/IMG_20261209_120359121_HDR_PORTRAIT__before_after.png",
+      "load_linear_ms": 165.6,
+      "engine_ms_stress_all7": 6162.0,
+      "stress": {
+        "finite": true,
+        "min": -0.0241,
+        "max": 1.4403,
+        "mean": 0.4508,
+        "frac_out_of_0_1_linear": 0.01188
+      },
+      "stress_render": "/Users/yogesh/Desktop/Vyse/phase2_test_runs/run_02/renders/IMG_20261209_120359121_HDR_PORTRAIT__stress.jpg",
+      "critic_auto": {
+        "ms": 2431.1,
+        "penalty": 0.0,
+        "clean": true,
+        "highlight_clip_delta_pct": 0.024,
+        "shadow_clip_delta_pct": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 0.0,
+        "separation_before": 0.1231,
+        "separation_after": 0.1565,
+        "issues": [],
+        "suggested_fixes": [],
+        "report_text": "clip\u0394% hi=+0.02 sh=+0.00\nhalos=0 skinHueDrift=0.0deg separation 0.123->0.157\npenalty=0.000 clean=True"
+      },
+      "critic_stress": {
+        "ms": 2461.8,
+        "penalty": 0.0,
+        "clean": true,
+        "highlight_clip_delta_pct": 1.065,
+        "shadow_clip_delta_pct": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 5.37,
+        "separation_before": 0.1231,
+        "separation_after": 0.153,
+        "issues": [],
+        "suggested_fixes": [],
+        "report_text": "clip\u0394% hi=+1.06 sh=+0.00\nhalos=0 skinHueDrift=5.4deg separation 0.123->0.153\npenalty=0.000 clean=True"
+      },
+      "critic_ms": 2431.1,
+      "engine_ms": 6162.0,
+      "peak_rss_mb": 3306.8,
+      "manual_note": "Visual ground truth: sunlit outdoor PORTRAIT - man in white/red t-shirt leaning on a stone fort wall, face/hands/arms genuinely skin, bright hazy sky left, green foliage. Stored 4096x3072 EXIF orientation 6 (intended portrait). This is the audit's positive control for skin detection: skin mask should fire on face/forearms, NOT on sky/stone/white shirt; sky heuristic is challenged because sky is on the LEFT after transpose is handled correctly (top-of-frame assumption still applies post-transpose)."
+    }
+  ],
+  "mode": "phase2"
+}

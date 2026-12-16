@@ -113,7 +113,7 @@ def run_cli(args: list[str], timeout: int = 900) -> dict:
         cmd = ["/usr/bin/time", "-l", *cmd]  # peak RSS for the subprocess benchmark
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     peak_mb = None
-    m = __import__("re").search(r"maximum resident set size\s+(\d+)", proc.stderr)
+    m = __import__("re").search(r"(\d+)\s+maximum resident set size", proc.stderr)
     if m:
         peak_mb = round(int(m.group(1)) / 1048576, 1)
     return {"args": args, "returncode": proc.returncode, "stdout": proc.stdout[-4000:],

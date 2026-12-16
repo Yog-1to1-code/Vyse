@@ -97,8 +97,8 @@ def _load_segformer():
     try:
         import torch  # noqa: F401
         from transformers import AutoImageProcessor, SegformerForSemanticSegmentation
-        proc = AutoImageProcessor.from_pretrained(SEG_MODEL)
-        model = SegformerForSemanticSegmentation.from_pretrained(SEG_MODEL).to(_device()).eval()
+        proc = AutoImageProcessor.from_pretrained(SEG_MODEL, local_files_only=_local_only())
+        model = SegformerForSemanticSegmentation.from_pretrained(SEG_MODEL, local_files_only=_local_only()).to(_device()).eval()
         inv = {int(k): v for k, v in model.config.id2label.items()}
         idx = {v: k for k, v in inv.items()}
         _MODEL_CACHE["seg"] = (proc, model, idx)
@@ -114,8 +114,8 @@ def _load_depth():
     try:
         import torch  # noqa: F401
         from transformers import AutoImageProcessor, AutoModelForDepthEstimation
-        proc = AutoImageProcessor.from_pretrained(DEPTH_MODEL)
-        model = AutoModelForDepthEstimation.from_pretrained(DEPTH_MODEL).to(_device()).eval()
+        proc = AutoImageProcessor.from_pretrained(DEPTH_MODEL, local_files_only=_local_only())
+        model = AutoModelForDepthEstimation.from_pretrained(DEPTH_MODEL, local_files_only=_local_only()).to(_device()).eval()
         _MODEL_CACHE["depth"] = (proc, model)
     except Exception as exc:
         _MODEL_CACHE["depth"] = None
@@ -127,10 +127,17 @@ def neural_available() -> bool:
     return _load_segformer() is not None
 
 
+def _local_only() -> bool:
+    return os.environ.get("VYSE_NO_DOWNLOAD", "") == "1" or os.environ.get("VYSE_LOCAL_FILES_ONLY", "") == "1"
+
+
 def _neural_masks_and_depth(srgb: np.ndarray):
     """(person, sky, depth_rank_map|None) at srgb resolution, or None if unavailable."""
-    import torch
-    import torch.nn.functional as F
+    try:
+        import torch
+        import torch.nn.functional as F
+    except Exception:
+        return None  # torch absent (lean Mac install): heuristic fallback upstream
     from PIL import Image
 
     seg = _load_segformer()
