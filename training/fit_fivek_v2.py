@@ -450,13 +450,16 @@ def hf_parquet_stream(a):
     first-row fetch even authenticated; direct shard download + pyarrow
     iteration is resumable and progress-visible. Yields same tuples as
     hf_stream; idx = row enumeration (matches done_ids resume semantics)."""
+    import glob as _glob
     import pyarrow.parquet as pq
-    pf = pq.ParquetFile(a.parquet_path)
+    paths = sorted(_glob.glob(a.parquet_path)) or [a.parquet_path]
     idx = 0
-    for batch in pf.iter_batches(batch_size=32):
-        for ex in batch.to_pylist():
-            yield idx, str(ex.get("id", ex.get("filename", idx))), ex[a.in_col]["bytes"], ex[a.tgt_col]["bytes"]
-            idx += 1
+    for p in paths:
+        pf = pq.ParquetFile(p)
+        for batch in pf.iter_batches(batch_size=32):
+            for ex in batch.to_pylist():
+                yield idx, str(ex.get("id", ex.get("filename", idx))), ex[a.in_col]["bytes"], ex[a.tgt_col]["bytes"]
+                idx += 1
 
 
 def hf_stream(a):
