@@ -38,7 +38,9 @@ def test_oklab_wb_warms():
 def test_local_dodge_burn_cell():
     img = flat(0.2)
     out = apply_op(img, EditOp(op="local_dodge_burn", scope="cell_A1", ev=1.0, feather_px=2))
-    assert float(out[0, 0].mean()) > float(out[-1, -1].mean()) + 0.05
+    # Phase-3: cell masks are elliptical Gaussians peaking at the cell centre
+    # (32px image -> A1 centre ~ (1,1)), not a filled rectangle.
+    assert float(out[1, 1].mean()) > float(out[-1, -1].mean()) + 0.05
 
 
 def test_vignette_darkens_corners():

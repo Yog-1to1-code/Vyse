@@ -52,12 +52,17 @@ How a retoucher reads it:
 1. **Find the subject** (usually centre, skin-like A/B, LL mid-high). Note its LL —
    a face below LL≈40 is underexposed; above LL≈82 risks Zone VIII+ skin clipping.
 2. **Find gaze thieves**: any non-subject cell with LL ≥ 90 (Zone IX+) is pulling the eye.
-   Plan a `local_dodge_burn` (negative EV) on that cell (§ops), feathered.
+   Plan a `local_dodge_burn` (negative EV) on that cell (§ops). Cell masks are soft
+   elliptical radial Gaussians (Lightroom radial-filter style, sigma ∝ cell size) —
+   there is no rectangle edge — but on smooth regions (sky, walls) still keep
+   |EV| gentle (≤0.7 typical) and prefer a wider cell/range over a strong burn.
 3. **Colour story**: compare subject A/B vs background A/B. Warm subject on cool
    background = separation. Same cast everywhere = flat; consider a split via
    `oklab_wb` scoped to `subject_skin` and/or `background`.
 4. **Texture honesty**: F≥8 next to F≤1 in your *mask boundary region* risks a halo.
-   Feather generously (30–60px) on local ops.
+   Feather generously (feather_px is resolution-scaled internally — 45 means the
+   same relative falloff at preview and native res). Cell scopes always get a
+   smooth radial falloff; semantic-mask scopes honour feather_px literally.
 5. You may request a foveal zoom (`zoom_cell`) on any cell needing native detail
    (eyes, speculars, seams) before committing.
 
@@ -91,7 +96,7 @@ What is measurably wrong now, citing exact cells, LL/A/B values and zone stats.
 | `tone_curve` | `highlights,shadows,whites,blacks` −1..+1 (signed lift+/darken− per zone) | roll off Zone IX/X, lift III–IV, protect blacks |
 | `oklab_wb` | `delta_a,delta_b` −0.3..+0.3 | tint/warmth, scoped (`subject_skin`) for split-tones |
 | `hsl_shift` | `hue_center` 0–360, `delta_h` −180..180°, `delta_s,delta_l` −1..+1 | one colour family only (sky/foliage) |
-| `local_dodge_burn` | `scope` (`cell_B2`, `cell_D4-E5`, mask name), `ev`, `feather_px` | gaze control, distraction suppression |
+| `local_dodge_burn` | `scope` (`cell_B2`, `cell_D4-E5`, mask name), `ev`, `feather_px` | gaze control, distraction suppression; cell = soft radial Gaussian, use gentle EV (≤0.7) on smooth sky/walls |
 | `clarity_grain` | `micro_contrast` −1..+1, `grain_sigma` 0..0.5, `grain_seed` | texture pop or matched film grain |
 | `vignette` | `amount` −1..+1, `midpoint` 0..1, `roundness` 0..2 | natural optical framing |
 

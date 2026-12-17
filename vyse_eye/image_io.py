@@ -110,10 +110,16 @@ def downscale_area(arr: np.ndarray, max_dim: int) -> np.ndarray:
 
 
 def save_srgb_float32(img_srgb: np.ndarray, path) -> str:
-    """Gamma sRGB float32 -> 8-bit PNG/JPEG on disk (only quantisation point)."""
+    """Gamma sRGB float32 -> 8-bit PNG/JPEG on disk (only quantisation point).
+
+    Phase-3: out-of-gamut values take a soft shoulder (soft_clip01) instead of
+    a hard clip — hard clipping embossed a wavy plateau-boundary contour into
+    smooth skies on run_01/run_02 stress renders."""
     from PIL import Image
 
-    arr = np.clip(np.asarray(img_srgb, dtype=np.float32), 0.0, 1.0)  # the one owned copy
+    from vyse_eye.oklab import soft_clip01
+
+    arr = soft_clip01(np.asarray(img_srgb, dtype=np.float32), knee=0.06)  # the one owned copy
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     arr *= np.float32(255.0); arr += np.float32(0.5)  # in-place scale (no extra full-frame temp)

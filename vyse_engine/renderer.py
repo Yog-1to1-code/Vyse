@@ -29,7 +29,9 @@ def render_image(source, ops, output_path=None) -> np.ndarray:
     linear = load_linear_float32(source)
     rendered = apply_ops(linear, ops)
     if output_path is not None:
-        save_srgb_float32(linear_to_srgb(np.clip(rendered, 0.0, None)), output_path)
+        # No hard clip here: linear_to_srgb extends linearly below 0, and
+        # save_srgb_float32 applies the soft gamut shoulder at quantisation.
+        save_srgb_float32(linear_to_srgb(rendered), output_path)
     return rendered
 
 

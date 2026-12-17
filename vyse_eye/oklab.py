@@ -117,6 +117,34 @@ def oklab_to_srgb(lab: np.ndarray) -> np.ndarray:
     return linear_to_srgb(oklab_to_linear_srgb(lab))
 
 
+def soft_clip01(x: np.ndarray, knee: float = 0.06) -> np.ndarray:
+    """C-infinity soft shoulder into [0,1] (identity away from the bounds).
+
+    Replaces hard ``np.clip`` in the engine: a hard clip turns a smooth sky
+    gradient into a flat plateau whose wavy boundary is a visible contour /
+    Mach band (Phase-3 audit, run_03). Asymptotes are exactly 0 and 1, so
+    export quantisation still reaches 0/255, but the derivative rolls off
+    smoothly instead of jumping to zero at the clip boundary."""
+    x = _f32(x)
+    k = np.float32(knee)
+    out = x.copy()
+    # lower shoulder (x<k): k + k*tanh((x-k)/k) — joins identity at x=k with
+    # matching slope 1 (C1), asymptote 0 as x->-inf. Upper shoulder mirrored.
+    m_lo = x < k
+    if m_lo.any():
+        out[m_lo] = k + k * np.tanh((x[m_lo] - k) / k)
+    m_hi = x > (1.0 - k)
+    if m_hi.any():
+        out[m_hi] = (1.0 - k) + k * np.tanh((x[m_hi] - (1.0 - k)) / k)
+    return out.astype(np.float32, copy=False)
+
+
+def smoothstep01(t: np.ndarray) -> np.ndarray:
+    """3t^2-2t^3 on clipped [0,1] — C1-smooth 0->1 ramp (chroma gates etc.)."""
+    t = np.clip(_f32(t), 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32, copy=False)
+
+
 __all__ = [
     "srgb_to_linear",
     "linear_to_srgb",
@@ -124,4 +152,6 @@ __all__ = [
     "oklab_to_linear_srgb",
     "srgb_to_oklab",
     "oklab_to_srgb",
+    "soft_clip01",
+    "smoothstep01",
 ]

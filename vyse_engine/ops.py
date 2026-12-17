@@ -11,7 +11,8 @@ from __future__ import annotations
 import numpy as np
 
 from vyse_engine.masks import gaussian_blur, resolve_mask
-from vyse_eye.oklab import linear_srgb_to_oklab, oklab_to_linear_srgb
+from vyse_eye.oklab import (linear_srgb_to_oklab, oklab_to_linear_srgb,
+                            soft_clip01, smoothstep01)
 from vyse_mind.schema import EditOp
 
 
@@ -50,10 +51,13 @@ def _tone_lut_delta(L: np.ndarray, op: EditOp) -> np.ndarray:
 def op_tone_curve(img: np.ndarray, op: EditOp) -> np.ndarray:
     lab = linear_srgb_to_oklab(img)
     L = lab[..., 0]
-    new_L = np.clip(L + _tone_lut_delta(L, op), 0.0, 1.0)
-    # Preserve chroma ratio where possible (avoid hue rotation), capped.
-    ratio = np.where(L > 1e-4, new_L / np.maximum(L, 1e-4), 1.0)
-    ratio = np.clip(ratio, 0.5, 2.0).astype(np.float32, copy=False)
+    # Phase-3: soft shoulder instead of hard clip — a hard L clip (and the old
+    # hard ratio cap) puts a C1 kink in smooth skies. Ratio is regularised
+    # ((newL+e)/(L+e)) so near-blacks don't get chroma amplified by a 1/L term;
+    # hue angle is preserved exactly (a,b scaled by the same factor).
+    new_L = soft_clip01(L + _tone_lut_delta(L, op), knee=0.05)
+    ratio = (new_L + np.float32(0.02)) / (L + np.float32(0.02))
+    ratio = (0.4 + 2.1 * soft_clip01((ratio - 0.4) / 2.1, knee=0.08)).astype(np.float32, copy=False)
     out = lab.copy()
     out[..., 0] = new_L
     out[..., 1] *= ratio; out[..., 2] *= ratio
@@ -114,16 +118,28 @@ def _hsl_to_rgb(H, S, L):
 def op_hsl_shift(img: np.ndarray, op: EditOp) -> np.ndarray:
     from vyse_eye.oklab import linear_to_srgb, srgb_to_linear
 
-    gamma = linear_to_srgb(np.clip(img, 0.0, None))  # HSL defined on display values
+    # Phase-3 (run_03 sky-contour fix): the old code hard-clipped its input
+    # (`clip(img,0,None)`) and output (`clip(edited_gamma,0,1)`) to [0,1].
+    # After an exposure/wb lift, 4.6% of portrait pixels exceed 1.0; hsl_shift
+    # flattened them into a plateau *inside* the chain, and the plateau's
+    # wavy iso-boundary is the jagged sky contour seen in run_01/run_02.
+    # Now: soft shoulders in/out (C-infinity), so >1 excursions compress
+    # smoothly instead of clipping. Additionally the hue weight is gated by
+    # saturation (smoothstep): near-white/achromatic pixels have meaningless
+    # hue angles (H jumps between channels as max/min swap), and the old
+    # ungated weight turned that noise into patchy lightness/saturation
+    # shifts in hazy skies.
+    gamma = soft_clip01(linear_to_srgb(img), knee=0.06)  # HSL on display values, no hard clip
     H, S, L = _rgb_to_hsl(gamma)
     diff = np.abs(((H - op.hue_center + 180.0) % 360.0) - 180.0)
-    w = np.exp(-(diff ** 2) / (2 * 60.0 ** 2)).astype(np.float32, copy=False)  # 60deg falloff
+    w_hue = np.exp(-(diff ** 2) / (2 * 60.0 ** 2)).astype(np.float32, copy=False)  # 60deg falloff
+    chroma_gate = smoothstep01((S - np.float32(0.02)) / np.float32(0.10))  # 0 at S<=.02, 1 at S>=.12
+    w = w_hue * chroma_gate
     H2 = (H + w * op.delta_h) % 360.0
-    S2 = np.clip(S * (1.0 + w * op.delta_s) + w * op.delta_s * 0.0, 0.0, 1.0)
-    # delta_s >0 boosts saturation multiplicatively; also allow via lerp toward colourful:
-    L2 = np.clip(L + w * op.delta_l * 0.5, 0.0, 1.0)
+    S2 = soft_clip01(S * (1.0 + w * op.delta_s), knee=0.06)
+    L2 = soft_clip01(L + w * op.delta_l * 0.5, knee=0.06)
     edited_gamma = _hsl_to_rgb(H2.astype(np.float32, copy=False), S2.astype(np.float32, copy=False), L2.astype(np.float32, copy=False))
-    edited = srgb_to_linear(np.clip(edited_gamma, 0.0, 1.0))
+    edited = srgb_to_linear(soft_clip01(edited_gamma, knee=0.06))
     if op.scope == "global":
         return edited
     return _blend_masked(img, edited, resolve_mask(op.scope, img, op.feather_px))
@@ -150,7 +166,7 @@ def op_clarity_grain(img: np.ndarray, op: EditOp) -> np.ndarray:
         # Grain stronger in shadows (film-like), deterministic per seed.
         strength = np.float32(op.grain_sigma) * (1.0 - 0.5 * np.clip(new_L, 0, 1))
         new_L = new_L + rng.standard_normal(L.shape).astype(np.float32, copy=False) * strength
-    out = lab.copy(); out[..., 0] = np.clip(new_L, 0.0, 1.0)
+    out = lab.copy(); out[..., 0] = soft_clip01(new_L, knee=0.05)  # no hard L clip kink
     edited = oklab_to_linear_srgb(out)
     if op.scope == "global":
         return edited

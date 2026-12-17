@@ -133,7 +133,9 @@ def encode_grid(image) -> GridEncoding:
 
 def parse_cell_ref(ref: str) -> tuple[int, int]:
     """'B2' -> (row=1, col=1); 'D4' -> (3,3). Columns A..L, rows 1..12."""
-    ref = ref.strip().upper().lstrip("CELL_").strip()
+    ref = ref.strip().upper()
+    if ref.startswith("CELL_"):
+        ref = ref[5:]
     letter, digits = ref[0], ref[1:]
     col = ord(letter) - ord("A")
     row = int(digits) - 1

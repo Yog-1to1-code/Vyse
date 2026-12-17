@@ -1,0 +1,240 @@
+{
+  "inputs_sha256_unchanged": true,
+  "photos": {
+    "20261209_102427.jpg": {
+      "brightest_cell": "D7",
+      "secs": 11.0,
+      "auto_cli_rc": 0,
+      "auto_stdout_tail": [
+        " branch#0 score=0.0039 penalty=0.800 sep=0.404",
+        " branch#1 score=0.4162 penalty=0.000 sep=0.416",
+        " branch#2 score=0.3758 penalty=0.000 sep=0.376",
+        "auto-retouched -> /Users/yogesh/Desktop/Vyse/phase2_test_runs/run_03_fixes/renders/20261209_102427__auto.jpg (branch 1)"
+      ],
+      "critic_stress": {
+        "penalty": 0.0,
+        "clean": true,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "smooth_grad_before": 0.0008,
+        "smooth_grad_after": 0.00093,
+        "halo_count": 0,
+        "skin_drift_deg": 0.71,
+        "clip_hi_pct": 0.119,
+        "clip_sh_pct": -0.106,
+        "issues": []
+      },
+      "critic_auto": {
+        "penalty": 0.0,
+        "clean": true,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "smooth_grad_before": 0.0008,
+        "smooth_grad_after": 0.00067,
+        "halo_count": 0,
+        "skin_drift_deg": 1.51,
+        "clip_hi_pct": 0.0,
+        "clip_sh_pct": -0.106,
+        "issues": []
+      },
+      "stress_linear_outside_01_frac": 0.0028
+    },
+    "IMG_20261120_103628794.jpg": {
+      "brightest_cell": "K7",
+      "secs": 11.4,
+      "auto_cli_rc": 0,
+      "auto_stdout_tail": [
+        " branch#1 score=0.4633 penalty=0.100 sep=0.514",
+        " branch#2 score=0.3936 penalty=0.100 sep=0.444",
+        " suggested 1-step fixes: [{'op': 'clarity_grain', 'scope': 'global', 'micro_contrast': -0.15}]",
+        "auto-retouched -> /Users/yogesh/Desktop/Vyse/phase2_test_runs/run_03_fixes/renders/IMG_20261120_103628794__auto.jpg (branch 0)"
+      ],
+      "critic_stress": {
+        "penalty": 0.0,
+        "clean": true,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "smooth_grad_before": 0.00071,
+        "smooth_grad_after": 0.00078,
+        "halo_count": 0,
+        "skin_drift_deg": 2.28,
+        "clip_hi_pct": 0.284,
+        "clip_sh_pct": 0.0,
+        "issues": []
+      },
+      "critic_auto": {
+        "penalty": 0.0,
+        "clean": true,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "smooth_grad_before": 0.00071,
+        "smooth_grad_after": 0.00074,
+        "halo_count": 0,
+        "skin_drift_deg": 0.11,
+        "clip_hi_pct": 0.011,
+        "clip_sh_pct": 0.0,
+        "issues": []
+      },
+      "stress_linear_outside_01_frac": 0.02493
+    },
+    "IMG_20261202_182148434_HDR.jpg": {
+      "brightest_cell": "E7",
+      "secs": 13.8,
+      "auto_cli_rc": 0,
+      "auto_stdout_tail": [
+        " branch#0 score=0.3317 penalty=0.000 sep=0.333",
+        " branch#1 score=0.3507 penalty=0.000 sep=0.352",
+        " branch#2 score=0.2862 penalty=0.000 sep=0.286",
+        "auto-retouched -> /Users/yogesh/Desktop/Vyse/phase2_test_runs/run_03_fixes/renders/IMG_20261202_182148434_HDR__auto.jpg (branch 1)"
+      ],
+      "critic_stress": {
+        "penalty": 0.0,
+        "clean": true,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "smooth_grad_before": 0.00071,
+        "smooth_grad_after": 0.00078,
+        "halo_count": 0,
+        "skin_drift_deg": 4.75,
+        "clip_hi_pct": 0.151,
+        "clip_sh_pct": -0.009,
+        "issues": []
+      },
+      "critic_auto": {
+        "penalty": 0.0,
+        "clean": true,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "smooth_grad_before": 0.00071,
+        "smooth_grad_after": 0.00074,
+        "halo_count": 0,
+        "skin_drift_deg": 0.15,
+        "clip_hi_pct": -0.013,
+        "clip_sh_pct": -0.006,
+        "issues": []
+      },
+      "stress_linear_outside_01_frac": 0.00492
+    },
+    "IMG_20261202_182206525_HDR.jpg": {
+      "brightest_cell": "E7",
+      "secs": 12.6,
+      "auto_cli_rc": 0,
+      "auto_stdout_tail": [
+        " branch#0 score=0.3755 penalty=0.000 sep=0.377",
+        " branch#1 score=0.3920 penalty=0.000 sep=0.393",
+        " branch#2 score=0.3234 penalty=0.000 sep=0.323",
+        "auto-retouched -> /Users/yogesh/Desktop/Vyse/phase2_test_runs/run_03_fixes/renders/IMG_20261202_182206525_HDR__auto.jpg (branch 1)"
+      ],
+      "critic_stress": {
+        "penalty": 0.0,
+        "clean": true,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "smooth_grad_before": 0.00062,
+        "smooth_grad_after": 0.0007,
+        "halo_count": 0,
+        "skin_drift_deg": 4.65,
+        "clip_hi_pct": 0.119,
+        "clip_sh_pct": -0.011,
+        "issues": []
+      },
+      "critic_auto": {
+        "penalty": 0.0,
+        "clean": true,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "smooth_grad_before": 0.00062,
+        "smooth_grad_after": 0.00066,
+        "halo_count": 0,
+        "skin_drift_deg": 0.34,
+        "clip_hi_pct": -0.016,
+        "clip_sh_pct": -0.007,
+        "issues": []
+      },
+      "stress_linear_outside_01_frac": 0.00444
+    },
+    "IMG_20261209_120359121_HDR_PORTRAIT.jpg": {
+      "brightest_cell": "L5",
+      "secs": 12.9,
+      "auto_cli_rc": 0,
+      "auto_stdout_tail": [
+        " branch#0 score=0.1245 penalty=0.000 sep=0.125",
+        " branch#1 score=0.1553 penalty=0.000 sep=0.156",
+        " branch#2 score=0.1167 penalty=0.000 sep=0.117",
+        "auto-retouched -> /Users/yogesh/Desktop/Vyse/phase2_test_runs/run_03_fixes/renders/IMG_20261209_120359121_HDR_PORTRAIT__auto.jpg (branch 1)"
+      ],
+      "critic_stress": {
+        "penalty": 0.0,
+        "clean": true,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "smooth_grad_before": 0.00071,
+        "smooth_grad_after": 0.00081,
+        "halo_count": 0,
+        "skin_drift_deg": 5.59,
+        "clip_hi_pct": 0.108,
+        "clip_sh_pct": 0.0,
+        "issues": []
+      },
+      "critic_auto": {
+        "penalty": 0.0,
+        "clean": true,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "smooth_grad_before": 0.00071,
+        "smooth_grad_after": 0.00075,
+        "halo_count": 0,
+        "skin_drift_deg": 0.02,
+        "clip_hi_pct": 0.005,
+        "clip_sh_pct": 0.0,
+        "issues": []
+      },
+      "stress_linear_outside_01_frac": 0.01943
+    },
+    "_portrait_old_defect_simulations_preview1024": {
+      "old_hard_box": {
+        "penalty": 0.4415,
+        "clean": false,
+        "banding_count": 5436,
+        "banding_frac": 0.01104,
+        "smooth_grad_before": 0.00087,
+        "smooth_grad_after": 0.00112,
+        "halo_count": 0,
+        "skin_drift_deg": 0.0,
+        "clip_hi_pct": 0.0,
+        "clip_sh_pct": 0.0,
+        "issues": [
+          {
+            "kind": "smooth_region_banding",
+            "severity": 0.442,
+            "detail": "5436 previously-smooth pixels (1.10% of smooth regions) gained a coherent new edge (mean smooth grad 0.0009->0.0011) \u2014 hard mask/box, clip plateau or posterisation contour suspected"
+          }
+        ]
+      },
+      "old_banding_step": {
+        "penalty": 2.1214,
+        "clean": false,
+        "banding_count": 22944,
+        "banding_frac": 0.04659,
+        "smooth_grad_before": 0.00087,
+        "smooth_grad_after": 0.00146,
+        "halo_count": 0,
+        "skin_drift_deg": 0.54,
+        "clip_hi_pct": 11.214,
+        "clip_sh_pct": 0.001,
+        "issues": [
+          {
+            "kind": "highlight_clipping",
+            "severity": 1.121,
+            "detail": "Zone X grew 11.21pts (>2.0)"
+          },
+          {
+            "kind": "smooth_region_banding",
+            "severity": 1.0,
+            "detail": "22944 previously-smooth pixels (4.66% of smooth regions) gained a coherent new edge (mean smooth grad 0.0009->0.0015) \u2014 hard mask/box, clip plateau or posterisation contour suspected"
+          }
+        ]
+      }
+    }
+  }
+}
