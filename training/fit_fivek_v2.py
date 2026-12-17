@@ -434,10 +434,19 @@ def align_pair(inp, tgt):                        # trap: orientation/EXIF mismat
 
 
 def decode_srgb(b):
+    """Decode to linear sRGB, downscaled to <=640px long edge BEFORE float
+    conversion (Colab OOM fix, run_05): full-res float32 copies x4 decode
+    workers spiked worker RSS to 9-11GB and Colab's oom_monitor SIGKILLed
+    the process. Area resize (per-pixel ops commute: ICC matrix, gamma)
+    keeps bucket quality; align/fit inputs are <=640px by design anyway."""
     from PIL import Image, ImageOps, ImageCms
     im = Image.open(io.BytesIO(b))
     icc = im.info.get("icc_profile")
     im = ImageOps.exif_transpose(im).convert("RGB")
+    w, h = im.size
+    scale = 640.0 / max(w, h)
+    if scale < 1.0:
+        im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.BOX)
     if icc:                                       # trap: non-sRGB embedded profile (AdobeRGB/ProPhoto) mis-read as sRGB
         try:
             src = ImageCms.ImageCmsProfile(io.BytesIO(icc))
@@ -445,7 +454,7 @@ def decode_srgb(b):
                 im = ImageCms.profileToProfile(im, src, ImageCms.createProfile("sRGB"), renderingIntent=1, outputMode="RGB")
         except Exception:
             pass
-    return s2l(torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0))
+    return s2l(torch.from_numpy(np.asarray(im).astype(np.float32) / 255.0))
 
 
 def hf_parquet_stream(a, start_idx=0):
@@ -496,8 +505,8 @@ def probe(a):
             print(k, "=", str(v)[:80])
 
 
-def prefetch(it, fn, n=8):                       # bounded decode-ahead (PIL releases the GIL); keeps streaming lazy
-    ex, q = ThreadPoolExecutor(4), deque()
+def prefetch(it, fn, n=6):                       # bounded decode-ahead; 2 workers = VM vCPU count (4 only contend + multiply transient RSS)
+    ex, q = ThreadPoolExecutor(2), deque()
     for item in it:
         q.append((item, ex.submit(fn, item)))
         if len(q) >= n:
@@ -632,6 +641,16 @@ def write_shard(out, n, recs):
     os.replace(p + ".tmp", p)                    # atomic: a killed Colab never leaves a half shard
 
 
+def _malloc_trim():
+    """Return freed heap arenas to the OS (glibc retains them per-thread;
+    with decode workers this inflated RSS for hours until OOM-killed)."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def run(a):
     os.makedirs(a.out, exist_ok=True)
     done, n_shard, buckets, dropped = done_ids(a.out), len(glob.glob(os.path.join(a.out, "shard_*.jsonl"))), {0: [], 1: []}, []
@@ -663,6 +682,7 @@ def run(a):
         b.append((idx, key, bi_, bt_, corr))
         if len(b) >= a.batch:
             write_shard(a.out, n_shard, flush(b, a, n_shard) + dropped); n_shard += 1; n += len(b); b.clear(); dropped = []
+            _malloc_trim()
             print(f"{n} photos, {(time.time() - t0) / n:.2f}s/photo", flush=True)
     for b in buckets.values():
         if b: write_shard(a.out, n_shard, flush(b, a, n_shard) + dropped); n_shard += 1; dropped = []
