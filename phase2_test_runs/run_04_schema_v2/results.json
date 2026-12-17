@@ -1,0 +1,140 @@
+{
+  "inputs_sha256_unchanged": true,
+  "photos": {
+    "20261209_102427.jpg": {
+      "secs": 13.5,
+      "auto_rc": 0,
+      "finite": true,
+      "critic_stress_v2": {
+        "penalty": 0.0,
+        "clean": true,
+        "smudge": 0.0086,
+        "smudge_r": 0.033,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 0.89,
+        "issues": []
+      },
+      "critic_auto": {
+        "penalty": 0.0,
+        "clean": true,
+        "smudge": 0.0,
+        "smudge_r": 0.0232,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 0.88,
+        "issues": []
+      }
+    },
+    "IMG_20261120_103628794.jpg": {
+      "secs": 12.8,
+      "auto_rc": 0,
+      "finite": true,
+      "critic_stress_v2": {
+        "penalty": 0.0,
+        "clean": true,
+        "smudge": 0.0,
+        "smudge_r": 0.0098,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 2.0,
+        "issues": []
+      },
+      "critic_auto": {
+        "penalty": 0.0,
+        "clean": true,
+        "smudge": 0.0,
+        "smudge_r": 0.0027,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 0.26,
+        "issues": []
+      }
+    },
+    "IMG_20261202_182148434_HDR.jpg": {
+      "secs": 13.4,
+      "auto_rc": 0,
+      "finite": true,
+      "critic_stress_v2": {
+        "penalty": 0.0,
+        "clean": true,
+        "smudge": 0.0,
+        "smudge_r": 0.0159,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 4.97,
+        "issues": []
+      },
+      "critic_auto": {
+        "penalty": 0.0,
+        "clean": true,
+        "smudge": 0.0,
+        "smudge_r": 0.0301,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 0.05,
+        "issues": []
+      }
+    },
+    "IMG_20261202_182206525_HDR.jpg": {
+      "secs": 12.8,
+      "auto_rc": 0,
+      "finite": true,
+      "critic_stress_v2": {
+        "penalty": 0.0,
+        "clean": true,
+        "smudge": 0.0,
+        "smudge_r": 0.0156,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 4.81,
+        "issues": []
+      },
+      "critic_auto": {
+        "penalty": 0.0,
+        "clean": true,
+        "smudge": 0.0,
+        "smudge_r": 0.0252,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 0.0,
+        "issues": []
+      }
+    },
+    "IMG_20261209_120359121_HDR_PORTRAIT.jpg": {
+      "secs": 17.7,
+      "auto_rc": 0,
+      "finite": true,
+      "critic_stress_v2": {
+        "penalty": 0.0,
+        "clean": true,
+        "smudge": 0.0,
+        "smudge_r": 0.0271,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 6.3,
+        "issues": []
+      },
+      "critic_auto": {
+        "penalty": 0.0,
+        "clean": true,
+        "smudge": 0.0,
+        "smudge_r": 0.0198,
+        "banding_count": 0,
+        "banding_frac": 0.0,
+        "halo_count": 0,
+        "skin_drift_deg": 0.01,
+        "issues": []
+      }
+    }
+  }
+}

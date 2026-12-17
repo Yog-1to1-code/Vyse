@@ -4,8 +4,13 @@ Lightroom slider keys (crs: namespace, values are strings in XML):
   Exposure2012 (EV), Highlights2012/Shadows2012/Whites2012/Blacks2012 (-100..100),
   Temperature/Tint (Kelvin/tint -> approximated into oklab_wb deltas),
   HueAdjustment*/SaturationAdjustment*/LightnessAdjustment* per colour family,
-  VignetteAmount/PostCropVignetteAmount.
+  VignetteAmount/PostCropVignetteAmount,
+  SplitToningShadowHue/Saturation, SplitToningHighlightHue/Saturation,
+  SplitToningBalance -> Schema-v2 `grade` op.
 Darktable `darktable:iop` exif blobs are ignored in Phase 2 v1 (documented gap).
+Schema v2: emitted ops are quantized (EV 0.1, hue 5deg, chroma 2dp) by the
+consumer (build_dataset); standalone cell-spot locals are never emitted here
+into FiveK SFT targets (cells are an ROI prior only — see vyse_mind/schema.py).
 """
 from __future__ import annotations
 
@@ -55,6 +60,17 @@ def _ops_from_root(root) -> list[dict]:
     vig = _f(slider_el, "VignetteAmount") or _f(slider_el, "PostCropVignetteAmount")
     if vig:
         ops.append({"op": "vignette", "scope": "global", "amount": max(-1, min(1, vig / 100.0))})
+    # split-toning/color grading -> grade (Schema v2). LR saturation is
+    # 0..100; Vyse grade chroma is Oklab units 0..0.08 (~x0.0008 scale).
+    st_sh_h, st_sh_s = _f(slider_el, "SplitToningShadowHue"), _f(slider_el, "SplitToningShadowSaturation")
+    st_hi_h, st_hi_s = _f(slider_el, "SplitToningHighlightHue"), _f(slider_el, "SplitToningHighlightSaturation")
+    st_bal = _f(slider_el, "SplitToningBalance")
+    if (st_sh_s or 0) > 0.5 or (st_hi_s or 0) > 0.5:
+        def _pt(h, s):
+            return {"h": float(h or 0.0) % 360.0, "c": max(0.0, min(0.08, (s or 0.0) * 0.0008))}
+        ops.append({"op": "grade", "scope": "global",
+                    "sh": _pt(st_sh_h, st_sh_s), "hi": _pt(st_hi_h, st_hi_s),
+                    "bal": max(-1.0, min(1.0, (st_bal or 0.0) / 100.0))})
     return ops
 
 

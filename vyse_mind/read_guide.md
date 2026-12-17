@@ -52,17 +52,19 @@ How a retoucher reads it:
 1. **Find the subject** (usually centre, skin-like A/B, LL mid-high). Note its LL —
    a face below LL≈40 is underexposed; above LL≈82 risks Zone VIII+ skin clipping.
 2. **Find gaze thieves**: any non-subject cell with LL ≥ 90 (Zone IX+) is pulling the eye.
-   Plan a `local_dodge_burn` (negative EV) on that cell (§ops). Cell masks are soft
-   elliptical radial Gaussians (Lightroom radial-filter style, sigma ∝ cell size) —
-   there is no rectangle edge — but on smooth regions (sky, walls) still keep
-   |EV| gentle (≤0.7 typical) and prefer a wider cell/range over a strong burn.
+   Plan a `local` op (negative EV) on that region (§ops): a `grad` for sky
+   falloff, a wide `rad` (r ≥ 0.12, |EV| ≤ 1.0), a `sem` sky/person/skin mask,
+   or `cells` **only** paired with a lightness `range` (cells alone are
+   rejected — they are an ROI prior, not an edit). On smooth regions (sky,
+   walls) keep |EV| gentle (≤0.7 typical): the Critic's smudge detector
+   vetoes mid-frequency gain blobs.
 3. **Colour story**: compare subject A/B vs background A/B. Warm subject on cool
    background = separation. Same cast everywhere = flat; consider a split via
    `oklab_wb` scoped to `subject_skin` and/or `background`.
 4. **Texture honesty**: F≥8 next to F≤1 in your *mask boundary region* risks a halo.
-   Feather generously (feather_px is resolution-scaled internally — 45 means the
-   same relative falloff at preview and native res). Cell scopes always get a
-   smooth radial falloff; semantic-mask scopes honour feather_px literally.
+   `local` shapes are intrinsically smooth (gradients ≥0.15 ramp, radial
+   Gaussians, guided-filtered semantic masks that hug real edges); scoped
+   legacy ops honour `feather_px`, which is resolution-scaled internally.
 5. You may request a foveal zoom (`zoom_cell`) on any cell needing native detail
    (eyes, speculars, seams) before committing.
 
@@ -92,20 +94,33 @@ What is measurably wrong now, citing exact cells, LL/A/B values and zone stats.
 
 | op | params | use it when |
 |----|--------|-------------|
+Schema v2.0 (frozen for vyse-base/vyse-vision). Values are quantized on
+serialization: EV to 0.1, hue to 5°, chroma to 2 decimals. Execution order
+is canonical regardless of emission order: exposure → oklab_wb →
+tone_curve → hsl_shift → grade → local → clarity_grain → vignette.
+
+| op | params | use it when |
+|----|--------|-------------|
 | `exposure` | `ev` −3..+3 | whole-frame gain; start here if global LL is off |
-| `tone_curve` | `highlights,shadows,whites,blacks` −1..+1 (signed lift+/darken− per zone) | roll off Zone IX/X, lift III–IV, protect blacks |
 | `oklab_wb` | `delta_a,delta_b` −0.3..+0.3 | tint/warmth, scoped (`subject_skin`) for split-tones |
+| `tone_curve` | `highlights,shadows,whites,blacks` −1..+1 (signed lift+/darken− per zone), `matte` 0..0.08 | roll off Zone IX/X, lift III–IV, protect blacks; `matte` = faded-film black lift |
 | `hsl_shift` | `hue_center` 0–360, `delta_h` −180..180°, `delta_s,delta_l` −1..+1 | one colour family only (sky/foliage) |
-| `local_dodge_burn` | `scope` (`cell_B2`, `cell_D4-E5`, mask name), `ev`, `feather_px` | gaze control, distraction suppression; cell = soft radial Gaussian, use gentle EV (≤0.7) on smooth sky/walls |
+| `grade` | `sh`,`mid`,`hi`: `{h: 0–360°, c: 0–0.08}`, `bal` −1..+1 | 3-way split-toning (cool shadows / warm highlights) |
+| `local` | `ev`, `shape`, optional `range {lo,hi,soft}` | gaze control. Shapes: `grad {from,to}` (ramp ≥0.15), `rad {c,r≥0.12}` (\|EV\|≤1.0), `sem {target: sky\|person\|skin\|bg}`, `cells {cells, intersect?}` — cells REQUIRES `range` or `intersect` (standalone cells rejected) |
 | `clarity_grain` | `micro_contrast` −1..+1, `grain_sigma` 0..0.5, `grain_seed` | texture pop or matched film grain |
 | `vignette` | `amount` −1..+1, `midpoint` 0..1, `roundness` 0..2 | natural optical framing |
 
-`scope`: `global` (default), a mask name (`subject_skin`, `subject_body`, `sky`,
-`background`, `bright_distractions`), or a grid cell/range (`cell_B2`, `cell_D4-E5`).
+`scope` (non-local ops): `global` (default), a mask name (`subject_skin`,
+`subject_body`, `sky`, `background`, `bright_distractions`), or a grid
+cell/range (`cell_B2`, `cell_D4-E5`). `local` uses `shape`/`range` instead.
+`range` restricts any `local` to an Oklab-L band (soft C² edges).
 
-## Retoucher's order of operations
-1. Global exposure → 2. tone_curve (protect highlights *before* lifting shadows) →
-3. oklab_wb → 4. local dodge/burn (gaze) → 5. hsl_shift → 6. clarity/grain → 7. vignette.
+## Retoucher's order of operations (canonical, enforced by the engine)
+1. exposure → 2. oklab_wb → 3. tone_curve (protect highlights *before*
+lifting shadows; matte last within the curve) → 4. hsl_shift → 5. grade →
+6. local (gaze; gentle EV on smooth regions — smudges are vetoed) →
+7. clarity/grain → 8. vignette.
 Keep 3–7 ops typical. Prefer one deliberate move over five timid ones.
-End-of-plan gut check: *Would Zone X grow? Would skin leave its hue band? Does any
-local mask edge sit on an FF cliff?* If yes, fix the plan before emitting it.
+End-of-plan gut check: *Would Zone X grow? Would skin leave its hue band?
+Does any local move paint a mid-frequency blob on a smooth sky/wall?*
+If yes, fix the plan before emitting it.

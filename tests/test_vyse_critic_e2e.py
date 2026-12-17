@@ -48,9 +48,9 @@ def test_halo_detector_triggers_on_unfeathered_mask():
     hard_after = (img * (1.0 + hard_mask[..., None] * (2.0 ** 1.5 - 1.0))).astype(np.float32)
     rep_hard = analyze_images(img, hard_after, mask=hard_mask)
     assert any(i.kind == "mask_halo" for i in rep_hard.issues), rep_hard.to_text()
-    soft = EditOp(op="local_dodge_burn", scope="cell_C3-F6", ev=1.5, feather_px=48)
-    rep_soft = analyze_images(img, apply_op(img, soft),
-                                mask=resolve_mask(soft.scope, img, feather_px=48))
+    from vyse_engine.masks import local_mask
+    soft = EditOp(op="local", ev=1.0, shape={"t": "rad", "c": [0.5, 0.5], "r": 0.45})
+    rep_soft = analyze_images(img, apply_op(img, soft), mask=local_mask(soft, img))
     assert not any(i.kind == "mask_halo" for i in rep_soft.issues), rep_soft.to_text()
     assert not any(i.kind == "smooth_region_banding" for i in rep_soft.issues), rep_soft.to_text()
 

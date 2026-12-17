@@ -7,18 +7,27 @@ from typing import Iterable, Union
 
 import numpy as np
 
-from vyse_engine.ops import apply_op
+from vyse_engine.ops import CANONICAL_ORDER, apply_op
 from vyse_eye.image_io import load_linear_float32, save_srgb_float32
 from vyse_eye.oklab import linear_to_srgb
 from vyse_mind.schema import EditOp
 
+_ORDER_INDEX = {name: i for i, name in enumerate(CANONICAL_ORDER)}
+
+
+def canonical_sort(ops) -> list:
+    """Stable sort into canonical photographic order (Schema v2):
+    exposure -> oklab_wb -> tone_curve -> hsl_shift -> grade -> local ->
+    clarity_grain -> vignette. Unknown ops sort last (apply_op rejects them)."""
+    return sorted(ops, key=lambda o: _ORDER_INDEX.get(o.op, len(_ORDER_INDEX)))
+
 
 def apply_ops(linear_rgb: np.ndarray, ops: Iterable[Union[EditOp, dict]], inplace: bool = False) -> np.ndarray:
-    """Apply ops sequentially. inplace=True lets exposure/vignette reuse the
-    buffer (cuts peak RSS on native-res winner renders)."""
+    """Apply ops in canonical order. inplace=True lets exposure/vignette
+    reuse the buffer (cuts peak RSS on native-res winner renders)."""
     img = np.asarray(linear_rgb, dtype=np.float32)
-    for raw in ops:
-        op = raw if isinstance(raw, EditOp) else EditOp(**dict(raw))
+    parsed = [(raw if isinstance(raw, EditOp) else EditOp(**dict(raw))) for raw in ops]
+    for op in canonical_sort(parsed):
         img = apply_op(img, op, inplace=inplace)
     return img.astype(np.float32, copy=False)
 
@@ -42,4 +51,4 @@ def load_ops_json(path) -> list[EditOp]:
     return [EditOp(**o) for o in data]
 
 
-__all__ = ["apply_ops", "render_image", "load_ops_json"]
+__all__ = ["apply_ops", "canonical_sort", "render_image", "load_ops_json"]

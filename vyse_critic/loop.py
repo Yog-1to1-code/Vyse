@@ -65,12 +65,15 @@ def _as_plan(raw, idx: int) -> EditPlan:
 
 def _combined_local_mask(preview: np.ndarray, plan: EditPlan):
     """Union of scoped-op masks (for the mask-edge halo detector), or None."""
-    from vyse_engine.masks import resolve_mask
+    from vyse_engine.masks import local_mask, resolve_mask
     union = None
     for op in plan.edit_ops:
-        if op.scope == "global":
+        if op.op == "local":
+            m = local_mask(op, preview)
+        elif op.scope == "global":
             continue
-        m = resolve_mask(op.scope, preview, feather_px=op.feather_px)
+        else:
+            m = resolve_mask(op.scope, preview, feather_px=op.feather_px)
         union = m if union is None else np.maximum(union, m)
     return union
 

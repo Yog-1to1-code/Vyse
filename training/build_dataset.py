@@ -40,9 +40,11 @@ def to_chat_record(rec: dict, traces: dict, guide_text: str) -> dict:
     else:
         vision, critique = _template_trace(rec)
         source = "template"
-    from vyse_mind.schema import EditPlan
+    from vyse_mind.schema import EditOp, EditPlan, quantize_ops
+    # Schema-v2 quantization (EV 0.1 / hue 5deg / chroma 2dp) for training data
+    ops = quantize_ops(ops)
     assistant = EditPlan(vision=vision, critique=critique,
-                         edit_ops=[__import__("vyse_mind.schema", fromlist=["EditOp"]).EditOp(**o) for o in ops]).to_xml()
+                         edit_ops=[EditOp(**o) for o in ops]).to_xml()
     user = f"Intent: {rec['intent']}\n\n{rec.get('photo_ir', '')}"
     return {
         "image": rec.get("image"), "intent": rec["intent"], "edit_ops": ops, "trace_source": source,

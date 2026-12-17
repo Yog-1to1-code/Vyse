@@ -117,13 +117,21 @@ def save_srgb_float32(img_srgb: np.ndarray, path) -> str:
     smooth skies on run_01/run_02 stress renders."""
     from PIL import Image
 
-    from vyse_eye.oklab import soft_clip01
+    from vyse_eye.oklab import soft_shoulder_high
 
-    arr = soft_clip01(np.asarray(img_srgb, dtype=np.float32), knee=0.06)  # the one owned copy
+    # upper soft shoulder only (identity in shadows — see soft_shoulder_high);
+    # final clip bounds the <0 crushed-black excursions.
+    arr = np.clip(soft_shoulder_high(np.asarray(img_srgb, dtype=np.float32), knee=0.06), 0.0, 1.0)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     arr *= np.float32(255.0); arr += np.float32(0.5)  # in-place scale (no extra full-frame temp)
-    Image.fromarray(arr.astype(np.uint8)).save(out)
+    img = Image.fromarray(arr.astype(np.uint8))
+    if out.suffix.lower() in (".jpg", ".jpeg"):
+        # q92 4:4:4: PIL defaults (q75 4:2:0) band smooth skies badly enough
+        # to trip the Critic smudge detector on legitimate renders (run_04).
+        img.save(out, quality=92, subsampling=1)
+    else:
+        img.save(out)
     return str(out)
 
 

@@ -1,18 +1,19 @@
-"""All 7 parametric operations in linear-sRGB float32 / Oklab float32.
+"""All 8 parametric operations (Schema v2.0) in linear-sRGB float32 / Oklab.
 
 Images flow through ops as linear sRGB float32 HxWx3, values may exceed
 [0,1] mid-chain (no banding, no premature clipping); only export clips.
 Every op takes the image + a validated EditOp and returns a new array.
-Global ops ignore scope masks except where the op is inherently local
-(local_dodge_burn, clarity_grain, oklab_wb and hsl_shift honour scope).
+Canonical execution order lives in renderer.py:
+exposure -> oklab_wb -> tone_curve -> hsl_shift -> grade -> local ->
+clarity_grain -> vignette.
 """
 from __future__ import annotations
 
 import numpy as np
 
-from vyse_engine.masks import gaussian_blur, resolve_mask
+from vyse_engine.masks import gaussian_blur, local_mask, resolve_mask
 from vyse_eye.oklab import (linear_srgb_to_oklab, oklab_to_linear_srgb,
-                            soft_clip01, smoothstep01)
+                            soft_clip01, smoothstep01, ss5)
 from vyse_mind.schema import EditOp
 
 
@@ -56,6 +57,9 @@ def op_tone_curve(img: np.ndarray, op: EditOp) -> np.ndarray:
     # ((newL+e)/(L+e)) so near-blacks don't get chroma amplified by a 1/L term;
     # hue angle is preserved exactly (a,b scaled by the same factor).
     new_L = soft_clip01(L + _tone_lut_delta(L, op), knee=0.05)
+    if op.matte:  # Schema-v2 black lift: out = m + (1-m)*curve(L); strictly monotone for m<1
+        m = np.float32(op.matte)
+        new_L = m + (np.float32(1.0) - m) * new_L
     ratio = (new_L + np.float32(0.02)) / (L + np.float32(0.02))
     ratio = (0.4 + 2.1 * soft_clip01((ratio - 0.4) / 2.1, knee=0.08)).astype(np.float32, copy=False)
     out = lab.copy()
@@ -145,11 +149,42 @@ def op_hsl_shift(img: np.ndarray, op: EditOp) -> np.ndarray:
     return _blend_masked(img, edited, resolve_mask(op.scope, img, op.feather_px))
 
 
-# 5 -------------------------------------------------------- local_dodge_burn
-def op_local_dodge_burn(img: np.ndarray, op: EditOp) -> np.ndarray:
-    mask = resolve_mask(op.scope, img, feather_px=op.feather_px)
-    gain = float(2.0 ** op.ev)
-    factor = (1.0 + mask * (gain - 1.0))[..., None].astype(np.float32, copy=False)
+# 5 ------------------------------------------------------------------- grade
+def op_grade(img: np.ndarray, op: EditOp) -> np.ndarray:
+    """3-way Oklab split-toning. Partition-of-unity C2 smootherstep weights
+    over L (pv = 0.5 + 0.2*bal); each zone shifts (a,b) along its hue unit
+    vector by w*c. No internal clipping — gamut handled by the export
+    soft shoulder, per Phase-3."""
+    lab = linear_srgb_to_oklab(img)
+    L = lab[..., 0]
+    pv = np.float32(0.5 + 0.2 * op.bal)
+    w_sh = np.float32(1.0) - ss5(pv - np.float32(0.30), pv, L)
+    w_hi = ss5(pv, pv + np.float32(0.30), L)
+    w_mid = (np.float32(1.0) - w_sh - w_hi).astype(np.float32, copy=False)
+    out = lab.copy()
+    for wgt, pt in ((w_sh, op.sh), (w_mid, op.mid), (w_hi, op.hi)):
+        if pt is None or pt.c == 0.0:
+            continue
+        rad = np.radians(np.float32(pt.h))
+        out[..., 1] += wgt * np.float32(pt.c * np.cos(rad))
+        out[..., 2] += wgt * np.float32(pt.c * np.sin(rad))
+    edited = oklab_to_linear_srgb(out)
+    if op.scope == "global":
+        return edited
+    return _blend_masked(img, edited, resolve_mask(op.scope, img, op.feather_px))
+
+
+# 6 ------------------------------------------------------------------- local
+def op_local(img: np.ndarray, op: EditOp) -> np.ndarray:
+    """Unified local adjustment (replaces local_dodge_burn): linear-light
+    gain exp2(ev * M). EV clamps are enforced in schema AND here (engine-side
+    defence for model_construct bypasses): rad |ev|<=1.0, non-sem |ev|<=1.5."""
+    mask = local_mask(op, img)
+    ev = float(op.ev)
+    t = op.shape.t if op.shape is not None else "grad"
+    cap = 1.0 if t == "rad" else (1.5 if t != "sem" else 3.0)
+    ev = max(-cap, min(cap, ev))
+    factor = np.exp2(np.float32(ev) * mask)[..., None].astype(np.float32, copy=False)
     return (img * factor).astype(np.float32, copy=False)
 
 
@@ -199,10 +234,17 @@ OPS = {
     "tone_curve": op_tone_curve,
     "oklab_wb": op_oklab_wb,
     "hsl_shift": op_hsl_shift,
-    "local_dodge_burn": op_local_dodge_burn,
+    "grade": op_grade,
+    "local": op_local,
     "clarity_grain": op_clarity_grain,
     "vignette": op_vignette,
 }
+
+# Canonical photographic execution order (Schema v2 freeze). Renderer sorts
+# plans into this order (stable) so model-emitted order cannot change the
+# result — important for training determinism.
+CANONICAL_ORDER = ("exposure", "oklab_wb", "tone_curve", "hsl_shift",
+                   "grade", "local", "clarity_grain", "vignette")
 
 
 def apply_op(img: np.ndarray, op: EditOp, inplace: bool = False) -> np.ndarray:

@@ -4,6 +4,17 @@ Model output contract:
     <vision>...</vision> <critique>...</critique> <edit_ops>[...JSON...]</edit_ops>
 Validation is strict: unknown ops / out-of-range parameters fail loudly so
 invalid plans never reach the deterministic engine.
+
+Schema v2.0 (architectural freeze, run_04) — locked for LoRA-1 (vyse-base)
+and LoRA-2 (vyse-vision):
+  * `local_dodge_burn` replaced by unified `local` (grad/sem/rad/cells shapes,
+    optional Oklab-L `range` mask). Standalone `cells` (ROI prior with no
+    range/sem intersection) is rejected — small-cell spots caused the
+    run_01/run_02 floating-box smudges.
+  * `grade` (3-way Oklab split-toning) added.
+  * `tone_curve.matte` (black lift) added.
+  * Parameter quantization for training/serialization: EV to 0.1, hue to
+    5deg, chroma to 2 decimals (`quantize_ops`).
 """
 from __future__ import annotations
 
@@ -11,29 +22,106 @@ import json
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+SCHEMA_VERSION = "2.0"
 
 OpName = Literal[
     "exposure", "tone_curve", "oklab_wb", "hsl_shift",
-    "local_dodge_burn", "clarity_grain", "vignette",
+    "grade", "local", "clarity_grain", "vignette",
 ]
+
+_Cfg = ConfigDict(populate_by_name=True)
 
 
 def _rng(field: str, lo: float, hi: float):
     return Field(default=0.0, ge=lo, le=hi, description=f"{field} in [{lo},{hi}]")
 
 
-class EditOp(BaseModel):
-    op: OpName
-    scope: str = Field(default="global", description="global | mask name | cell_XY | cell_XY-ZW")
+def _round_to(v: float, step: float) -> float:
+    return float(round(round(float(v) / step) * step, 10))
 
-    # exposure
+
+def _check_xy(v, name: str):
+    if v is None:
+        raise ValueError(f"{name} required")
+    v = [float(x) for x in v]
+    if len(v) != 2 or not all(0.0 <= x <= 1.0 for x in v):
+        raise ValueError(f"{name} must be [x, y] in [0, 1], got {v!r}")
+    return v
+
+
+class GradePoint(BaseModel):
+    model_config = _Cfg
+    h: float = Field(default=0.0, ge=0.0, le=360.0, description="Oklab hue angle (deg)")
+    c: float = Field(default=0.0, ge=0.0, le=0.08, description="chroma shift 0..0.08")
+
+
+class LocalRange(BaseModel):
+    """Oklab lightness range mask bounds (C2 smootherstep edges in engine)."""
+    model_config = _Cfg
+    lo: float = Field(ge=0.0, le=1.0)
+    hi: float = Field(ge=0.0, le=1.0)
+    soft: float = Field(default=0.12, ge=0.01, le=0.5)
+
+    @model_validator(mode="after")
+    def _lo_lt_hi(self):
+        if not self.lo < self.hi:
+            raise ValueError(f"range.lo ({self.lo}) must be < range.hi ({self.hi})")
+        return self
+
+
+SemTarget = Literal["sky", "person", "skin", "bg"]
+
+
+class LocalShape(BaseModel):
+    """Spatial shape of a `local` op. Exactly the fields for `t` are used."""
+    model_config = _Cfg
+    t: Literal["grad", "sem", "rad", "cells"]
+    # grad
+    from_pt: list[float] | None = Field(default=None, alias="from")
+    to_pt: list[float] | None = Field(default=None, alias="to")
+    # sem
+    target: SemTarget | None = None
+    # rad
+    c: list[float] | None = None
+    r: float | None = Field(default=None, ge=0.12, le=1.5,
+                            description="radial radius (normalized); >=0.12 floor — sensor-dust scales impossible")
+    # cells (ROI prior only; needs range or intersect, enforced on EditOp)
+    cells: str | None = None
+    intersect: SemTarget | None = None
+
+    @model_validator(mode="after")
+    def _per_type(self):
+        if self.t == "grad":
+            self.from_pt = _check_xy(self.from_pt, "shape.from")
+            self.to_pt = _check_xy(self.to_pt, "shape.to")
+        elif self.t == "sem":
+            if self.target is None:
+                raise ValueError("shape.target (sky|person|skin|bg) required for t='sem'")
+        elif self.t == "rad":
+            self.c = _check_xy(self.c, "shape.c")
+            if self.r is None:
+                raise ValueError("shape.r required for t='rad'")
+        elif self.t == "cells":
+            if not self.cells:
+                raise ValueError("shape.cells (e.g. 'D3' or 'D3-F6') required for t='cells'")
+        return self
+
+
+class EditOp(BaseModel):
+    model_config = _Cfg
+    op: OpName
+    scope: str = Field(default="global", description="global | mask name | cell_XY | cell_XY-ZW (non-local ops)")
+
+    # exposure / local
     ev: float = _rng("ev", -3.0, 3.0)
     # tone_curve
     highlights: float = _rng("highlights", -1.0, 1.0)
     shadows: float = _rng("shadows", -1.0, 1.0)
     whites: float = _rng("whites", -1.0, 1.0)
     blacks: float = _rng("blacks", -1.0, 1.0)
+    matte: float = Field(default=0.0, ge=0.0, le=0.08, description="black lift 0..0.08 (faded-film)")
     # oklab_wb
     delta_a: float = _rng("delta_a", -0.3, 0.3)
     delta_b: float = _rng("delta_b", -0.3, 0.3)
@@ -42,7 +130,15 @@ class EditOp(BaseModel):
     delta_h: float = _rng("delta_h(deg)", -180.0, 180.0)
     delta_s: float = _rng("delta_s", -1.0, 1.0)
     delta_l: float = _rng("delta_l", -1.0, 1.0)
-    # local_dodge_burn / clarity_grain
+    # grade (3-way split-toning)
+    sh: GradePoint | None = None
+    mid: GradePoint | None = None
+    hi: GradePoint | None = None
+    bal: float = _rng("bal", -1.0, 1.0)
+    # local
+    shape: LocalShape | None = None
+    range_: LocalRange | None = Field(default=None, alias="range")
+    # clarity_grain / scoped legacy fields
     feather_px: float = Field(default=32.0, ge=0.0, le=512.0)
     micro_contrast: float = _rng("micro_contrast", -1.0, 1.0)
     grain_sigma: float = Field(default=0.0, ge=0.0, le=0.5)
@@ -52,29 +148,85 @@ class EditOp(BaseModel):
     midpoint: float = Field(default=0.65, ge=0.0, le=1.0)
     roundness: float = Field(default=1.0, ge=0.0, le=2.0)
 
-    @model_validator(mode="after")
-    def _scope_syntax(self):
-        s = self.scope.strip()
+    @field_validator("scope")
+    @classmethod
+    def _scope_syntax(cls, s: str) -> str:
+        s = str(s).strip()
         if s == "global" or not s.startswith("cell_"):
-            return self
+            return s
         ref = s[5:].upper()
-        if "-" in ref:
-            a, b = ref.split("-", 1)
-            for part in (a, b):
-                if not (len(part) >= 2 and part[0].isalpha() and part[1:].isdigit()):
-                    raise ValueError(f"bad cell range in scope {self.scope!r}")
-        elif not (len(ref) >= 2 and ref[0].isalpha() and ref[1:].isdigit()):
-            raise ValueError(f"bad cell scope {self.scope!r}, expected e.g. cell_B2 or cell_D4-E5")
+        parts = ref.split("-", 1) if "-" in ref else [ref]
+        for part in parts:
+            if not (len(part) >= 2 and part[0].isalpha() and part[1:].isdigit()):
+                raise ValueError(f"bad cell scope {s!r}, expected e.g. cell_B2 or cell_D4-E5")
+        return s
+
+    @model_validator(mode="after")
+    def _v2_rules(self):
+        if self.op == "local":
+            if self.shape is None:
+                raise ValueError("op 'local' requires shape {t: grad|sem|rad|cells, ...}")
+            t = self.shape.t
+            if t == "rad" and abs(self.ev) > 1.0:
+                raise ValueError(f"|ev| <= 1.0 for rad local ops, got {self.ev}")
+            if t != "sem" and abs(self.ev) > 1.5:
+                raise ValueError(f"|ev| <= 1.5 for non-sem local ops, got {self.ev}")
+            if t == "cells" and self.range_ is None and self.shape.intersect is None:
+                raise ValueError(
+                    "standalone 'cells' shape rejected: cells are an ROI prior only — "
+                    "pair with a lightness 'range' or a sem 'intersect'")
         return self
+
+    def quantized_dict(self) -> dict:
+        """Canonical training/serialization form: EV->0.1, hue->5deg,
+        chroma->2dp, everything else 3dp; aliases resolved (from/to/range)."""
+        d = self.model_dump(by_alias=True, exclude_none=True)
+        out = {}
+        for k, v in d.items():
+            if k in ("ev",):
+                out[k] = _round_to(v, 0.1)
+            elif k in ("hue_center", "delta_h"):
+                out[k] = _round_to(v, 5.0) % 360.0 if k == "hue_center" else _round_to(v, 5.0)
+            elif k in ("sh", "mid", "hi") and isinstance(v, dict):
+                out[k] = {"h": _round_to(v.get("h", 0.0), 5.0) % 360.0,
+                          "c": round(float(v.get("c", 0.0)), 2)}
+            elif k == "shape" and isinstance(v, dict):
+                s = dict(v)
+                if "r" in s:
+                    s["r"] = round(float(s["r"]), 2)
+                for kk in ("from", "to", "c"):
+                    if kk in s and s[kk] is not None:
+                        s[kk] = [round(float(x), 2) for x in s[kk]]
+                out[k] = s
+            elif k == "range" and isinstance(v, dict):
+                out[k] = {kk: round(float(vv), 2) for kk, vv in v.items()}
+            elif isinstance(v, float):
+                out[k] = round(v, 3)
+            else:
+                out[k] = v
+        return out
+
+
+def quantize_ops(ops) -> list[dict]:
+    """Training-data/serialization quantization for a list of ops (dicts or EditOp)."""
+    return [(o if isinstance(o, EditOp) else EditOp(**dict(o))).quantized_dict() for o in ops]
 
 
 class EditPlan(BaseModel):
+    model_config = _Cfg
+    schema_version: str = SCHEMA_VERSION
     vision: str = ""
     critique: str = ""
     edit_ops: list[EditOp] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _version(self):
+        if self.schema_version != SCHEMA_VERSION:
+            raise ValueError(f"unsupported schema_version {self.schema_version!r} (expected {SCHEMA_VERSION!r})")
+        return self
+
     def to_xml(self) -> str:
-        ops = json.dumps([o.model_dump() for o in self.edit_ops], indent=2)
+        ops = json.dumps(quantize_ops(self.edit_ops), indent=2)
         return f"<vision>\n{self.vision.strip()}\n</vision>\n<critique>\n{self.critique.strip()}\n</critique>\n<edit_ops>\n{ops}\n</edit_ops>"
 
 
@@ -99,4 +251,5 @@ def parse_mind_response(text: str) -> EditPlan:
                     edit_ops=[EditOp(**o) for o in raw_ops])
 
 
-__all__ = ["EditOp", "EditPlan", "parse_mind_response", "OpName"]
+__all__ = ["SCHEMA_VERSION", "EditOp", "EditPlan", "GradePoint", "LocalRange", "LocalShape",
+           "parse_mind_response", "quantize_ops", "OpName", "SemTarget"]

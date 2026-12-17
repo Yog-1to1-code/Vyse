@@ -1,11 +1,15 @@
 """GRPO closed-loop RL: Vyse-Engine + Vyse-Critic as the verifiable reward.
 
-Reward per completion (deterministic, no learned RM):
+Reward per completion (deterministic, no learned RM) — Schema v2
+multiplicative gating:
   invalid plan            -> -1.0
-  valid plan              -> 0.4 * physics_score          (1 - min(penalty,1))
-                           + 0.3 * separation_score     (critic sep_after, capped /0.5)
-                           + 0.3 * target_alignment     (1 - L1(mean Lab render, target render)/2,
-                                                          or sep-based fallback when no target ops)
+  P_smudge >= 0.9         -> -1.0  (hard veto, immediate)
+  otherwise               -> R = R_quality * (1 - P_smudge) * (1 - P_band) * (1 - P_clip)
+  with R_quality = 0.4 * physics_score (1 - min(penalty,1))
+                 + 0.3 * separation_score     (critic sep_after, capped /0.5;
+                                               computed only after the smudge gate)
+                 + 0.3 * target_alignment     (1 - L1(mean Lab render, target render)/2,
+                                               or sep-based fallback when no target ops)
 Rendering/scoring at 512px preview for speed. TRL GRPOTrainer calls
 `reward_function(prompts, completions, completion_ids/…, **extra)`; ours also
 accepts plain completion strings for the smoke test.
@@ -42,7 +46,12 @@ def reward_for_ops(ops, before_linear: np.ndarray, target_ops=None) -> float:
     if not np.isfinite(rendered).all():
         return -1.0
     rep = analyze_images(before_linear, rendered)
-    physics = 1.0 - min(rep.penalty, 1.0)
+    # Schema-v2 hard veto: a strong smudge zeroes the reward outright.
+    if rep.smudge >= 0.9:
+        return -1.0
+    gated = ("smudge", "smooth_region_banding", "highlight_clipping", "shadow_clipping")
+    physics = 1.0 - min(sum(i.severity for i in rep.issues if i.kind not in gated), 1.0)
+    # separation bonus is computed only after the smudge gate (above)
     separation = float(np.clip(rep.separation_after / 0.5, 0.0, 1.0))
     if target_ops:
         from vyse_eye.oklab import linear_srgb_to_oklab
@@ -52,7 +61,11 @@ def reward_for_ops(ops, before_linear: np.ndarray, target_ops=None) -> float:
         align = float(np.clip(1.0 - np.abs(a - b).sum() / 2.0, 0.0, 1.0))
     else:
         align = separation
-    return float(0.4 * physics + 0.3 * separation + 0.3 * align - 0.5 * rep.penalty)
+    r_quality = 0.4 * physics + 0.3 * separation + 0.3 * align
+    p_band = min(sum(i.severity for i in rep.issues if i.kind == "smooth_region_banding"), 1.0)
+    p_clip = min(sum(i.severity for i in rep.issues
+                     if i.kind in ("highlight_clipping", "shadow_clipping")), 1.0)
+    return float(r_quality * (1.0 - rep.smudge) * (1.0 - p_band) * (1.0 - p_clip))
 
 
 def compute_rewards(completions, image_paths=None, before_linears=None, target_ops_list=None, **_kw) -> list[float]:

@@ -52,7 +52,10 @@ def test_old_banding_step_triggers_banding_penalty():
 # ---------------------------------------------------------------- fixed engine
 def test_fixed_cell_dodge_burn_clean_on_sky():
     img = _sky()
-    out = apply_op(img, EditOp(op="local_dodge_burn", scope="cell_D3", ev=-0.8, feather_px=45))
+    # Schema v2: cell ROI paired with a full lightness range (standalone rejected)
+    out = apply_op(img, EditOp(op="local", ev=-0.8,
+                               shape={"t": "cells", "cells": "D3"},
+                               range={"lo": 0.0, "hi": 1.0}))
     rep = analyze_images(img, out)
     assert not _banding(rep), rep.to_text()
     # still visibly burns at the cell centre
@@ -136,7 +139,8 @@ def test_fixed_stress_render_portrait_no_sky_contour():
         EditOp(op="tone_curve", highlights=-0.2, shadows=0.2, whites=-0.1, blacks=0.05),
         EditOp(op="oklab_wb", delta_a=0.01, delta_b=0.02),
         EditOp(op="hsl_shift", hue_center=210, delta_h=5, delta_s=0.1, delta_l=0.05),
-        EditOp(op="local_dodge_burn", scope="cell_E3", ev=-0.8, feather_px=45),
+        EditOp(op="local", ev=-0.8, shape={"t": "grad", "from": [0.5, 0.0], "to": [0.5, 0.45]},
+               range={"lo": 0.6, "hi": 1.0}),
         EditOp(op="clarity_grain", micro_contrast=0.3, grain_sigma=0.015, grain_seed=42),
         EditOp(op="vignette", amount=-0.18, midpoint=0.65),
     ]

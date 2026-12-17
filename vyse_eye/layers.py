@@ -259,7 +259,7 @@ def get_masks_for_scope(linear_rgb: np.ndarray) -> dict:
     srgb = linear_to_srgb(np.clip(linear_rgb, 0.0, None))
     key = _fingerprint(srgb)
     hit = _MASK_CACHE.get(key)
-    if hit is not None and hit[0].shape == srgb.shape[:2]:
+    if hit is not None and tuple(hit[0]) == tuple(srgb.shape[:2]):
         return hit[1]
     oklab = linear_srgb_to_oklab(np.asarray(linear_rgb, np.float32))
     analysis = analyze_layers(srgb, oklab)

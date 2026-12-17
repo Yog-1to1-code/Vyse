@@ -11,7 +11,7 @@ def flat(v=0.25):
 
 def test_all_ops_exist():
     assert set(OPS) == {"exposure", "tone_curve", "oklab_wb", "hsl_shift",
-                        "local_dodge_burn", "clarity_grain", "vignette"}
+                        "grade", "local", "clarity_grain", "vignette"}
 
 
 def test_exposure_doubles():
@@ -35,12 +35,24 @@ def test_oklab_wb_warms():
     assert b_after > b_before + 0.03
 
 
-def test_local_dodge_burn_cell():
+def test_local_cells_with_range():
+    # Schema v2: cells shape is an ROI prior — valid when paired with a
+    # lightness range (standalone cells are rejected, tested in Phase-4).
     img = flat(0.2)
-    out = apply_op(img, EditOp(op="local_dodge_burn", scope="cell_A1", ev=1.0, feather_px=2))
-    # Phase-3: cell masks are elliptical Gaussians peaking at the cell centre
-    # (32px image -> A1 centre ~ (1,1)), not a filled rectangle.
+    out = apply_op(img, EditOp(op="local", ev=1.0,
+                               shape={"t": "cells", "cells": "A1"},
+                               range={"lo": 0.0, "hi": 1.0}))
+    # elliptical Gaussian ROI peaks at the cell centre (~ (1,1) on 32px)
     assert float(out[1, 1].mean()) > float(out[-1, -1].mean()) + 0.05
+
+
+def test_grade_and_matte():
+    img = flat(0.4)
+    out = apply_op(img, EditOp(op="grade", sh={"h": 205, "c": 0.03}, hi={"h": 55, "c": 0.025}))
+    assert np.isfinite(out).all() and not np.allclose(out, img)
+    dark = flat(0.02)
+    lifted = apply_op(dark, EditOp(op="tone_curve", matte=0.05))
+    assert float(lifted.mean()) > float(dark.mean()) + 0.005  # black lift applied
 
 
 def test_vignette_darkens_corners():

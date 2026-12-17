@@ -29,7 +29,8 @@ or `{"edit_ops": [...]}`. Example:
   {"op": "exposure", "ev": 0.25},
   {"op": "tone_curve", "scope": "global", "highlights": -0.35, "shadows": 0.20, "blacks": -0.08},
   {"op": "oklab_wb", "scope": "subject_skin", "delta_a": 0.01, "delta_b": 0.03},
-  {"op": "local_dodge_burn", "scope": "cell_B2", "ev": -1.4, "feather_px": 45},
+  {"op": "local", "ev": -0.7, "shape": {"t": "grad", "from": [0.5, 0.0], "to": [0.5, 0.45]}, "range": {"lo": 0.6, "hi": 1.0}},
+  {"op": "grade", "sh": {"h": 205, "c": 0.03}, "hi": {"h": 55, "c": 0.025}, "bal": 0.0},
   {"op": "vignette", "scope": "global", "amount": -0.18, "midpoint": 0.65}
 ]
 ```

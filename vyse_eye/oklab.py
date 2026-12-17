@@ -139,10 +139,44 @@ def soft_clip01(x: np.ndarray, knee: float = 0.06) -> np.ndarray:
     return out.astype(np.float32, copy=False)
 
 
+def soft_shoulder_high(x: np.ndarray, knee: float = 0.06) -> np.ndarray:
+    """Identity below 1-knee, tanh shoulder to asymptote 1 above it.
+
+    Export-only gamut rolloff (run_04): the symmetric soft_clip01 lifts
+    near-blacks (gamma 0 -> ~0.014), which manufactures a gain field on
+    smooth dark regions when a saved render is compared against the
+    untouched original. Identity through the shadows avoids that; values
+    below 0 are left for the caller's clip (crushed blacks), values above
+    1-knee compress smoothly instead of plateau-clipping in skies."""
+    x = _f32(x)
+    k = np.float32(knee)
+    out = x.copy()
+    m = x > (1.0 - k)
+    if m.any():
+        out[m] = (1.0 - k) + k * np.tanh((x[m] - (1.0 - k)) / k)
+    return out.astype(np.float32, copy=False)
+
+
 def smoothstep01(t: np.ndarray) -> np.ndarray:
     """3t^2-2t^3 on clipped [0,1] — C1-smooth 0->1 ramp (chroma gates etc.)."""
     t = np.clip(_f32(t), 0.0, 1.0)
     return (t * t * (3.0 - 2.0 * t)).astype(np.float32, copy=False)
+
+
+def smootherstep01(t: np.ndarray) -> np.ndarray:
+    """t^3(6t^2-15t+10) on clipped [0,1] — C2 smootherstep (quintic).
+
+    Schema v2 (run_04): range masks, grade partition weights and the Critic
+    smoothness gate use ss5 because its vanishing first AND second
+    derivatives at the joins cannot emboss a visible contour into a smooth
+    region the way a C1 ramp's curvature jump can."""
+    t = np.clip(_f32(t), 0.0, 1.0)
+    return (t * t * t * (t * (t * np.float32(6.0) - np.float32(15.0)) + np.float32(10.0))).astype(np.float32, copy=False)
+
+
+def ss5(a: float, b: float, x: np.ndarray) -> np.ndarray:
+    """smootherstep01 remapped onto [a,b]: 0 below a, 1 above b (needs b>a)."""
+    return smootherstep01((_f32(x) - np.float32(a)) / np.float32(max(b - a, 1e-9)))
 
 
 __all__ = [
@@ -153,5 +187,8 @@ __all__ = [
     "srgb_to_oklab",
     "oklab_to_srgb",
     "soft_clip01",
+    "soft_shoulder_high",
     "smoothstep01",
+    "smootherstep01",
+    "ss5",
 ]

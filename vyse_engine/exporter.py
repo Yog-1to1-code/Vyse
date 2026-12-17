@@ -14,16 +14,17 @@ from pathlib import Path
 import numpy as np
 
 from vyse_engine.ops import apply_op
-from vyse_eye.oklab import linear_to_srgb
-from vyse_mind.schema import EditOp
+from vyse_engine.renderer import canonical_sort
+from vyse_eye.oklab import linear_to_srgb, soft_shoulder_high
+from vyse_mind.schema import SCHEMA_VERSION, EditOp, quantize_ops
 
 
 def export_xmp(ops: list[EditOp], source_image: str, out_path) -> str:
-    payload = json.dumps([o.model_dump() for o in ops], indent=2)
+    payload = json.dumps(quantize_ops(ops), indent=2)
     # escape for XML text node
     safe = payload.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     xmp = f'''<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
- <rdf:Description rdf:about="" xmlns:vyse="http://vyse.local/1.0/" vyse:source="{source_image}">
+ <rdf:Description rdf:about="" xmlns:vyse="http://vyse.local/1.0/" vyse:source="{source_image}" vyse:schema="{SCHEMA_VERSION}">
   <vyse:edit_ops>{safe}</vyse:edit_ops>
  </rdf:Description></rdf:RDF></x:xmpmeta>'''
     p = Path(out_path); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(xmp)
@@ -39,12 +40,12 @@ def export_cube(ops: list[EditOp], out_path, size: int = 32) -> tuple[str, list[
     # reshaping to (N,1,3) so spatial ops would act trivially -> skip them.
     img = flat.reshape(-1, 1, 3).astype(np.float32)
     skipped = []
-    for op in ops:
-        if op.scope != "global" or op.op in ("vignette", "local_dodge_burn"):
+    for op in canonical_sort(ops):
+        if op.scope != "global" or op.op in ("vignette", "local"):
             skipped.append(f"{op.op}:{op.scope}")
             continue
         img = apply_op(img, op)
-    lut_gamma = np.clip(linear_to_srgb(np.clip(img.reshape(-1, 3), 0.0, None)), 0.0, 1.0)
+    lut_gamma = np.clip(soft_shoulder_high(linear_to_srgb(img.reshape(-1, 3)), knee=0.06), 0.0, 1.0)
     lines = [f"TITLE \"Vyse LUT\"", f"LUT_3D_SIZE {size}"]
     for r, g, b in lut_gamma:
         lines.append(f"{r:.6f} {g:.6f} {b:.6f}")
