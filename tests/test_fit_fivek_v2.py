@@ -115,6 +115,14 @@ def test_ops_json_schema_keys():
     assert "delta_a" in wb and "delta_b" in wb and "da" not in wb
 
 
+def test_cli_has_hf_config_default_c():
+    # regression: logasja/mit-adobe-fivek requires a config name (a-e)
+    r = subprocess.run([sys.executable, str(ROOT / "training" / "fit_fivek_v2.py"), "--help"],
+                       capture_output=True, text=True, timeout=120, cwd=ROOT)
+    assert r.returncode == 0, r.stderr[-500:]
+    assert "--hf_config" in r.stdout
+
+
 @pytest.mark.skipif(not fit._HAVE_TORCH, reason="torch only on Colab (parity CLI)")
 def test_parity_cli_subprocess():
     r = subprocess.run([sys.executable, str(ROOT / "training" / "fit_fivek_v2.py"), "--parity-check"],

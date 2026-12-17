@@ -162,7 +162,7 @@ def render(lin, ph, vig_r):
     y = y + dl
     g = ph["grade"]                                                            # [sh_a, sh_b, hi_a, hi_b] (+ optional mid/bal)
     bal = ph.get("bal", torch.zeros_like(V(ph["sat"], 0))[:, 0])
-    pv = 0.5 + 0.2 * bal
+    pv = (0.5 + 0.2 * bal).view(-1, 1, 1)  # (B,1,1): broadcasts against y (B,H,W)
     wsh, whi = 1 - ss(pv - .3, pv, y), ss(pv, pv + .3, y)
     wmid = 1 - wsh - whi
     a2 = a2 + wsh * V(g, 0) + whi * V(g, 2)
@@ -447,7 +447,7 @@ def decode_srgb(b):
 
 def hf_stream(a):
     from datasets import load_dataset, Image as HFImage
-    ds = load_dataset(a.hf_repo, split=a.split_name, streaming=True)
+    ds = load_dataset(a.hf_repo, a.hf_config, split=a.split_name, streaming=True)
     cols = list(ds.features) if ds.features else []
     for c in (a.in_col, a.tgt_col):
         if cols and c not in cols: raise SystemExit(f"column {c!r} not in {cols}; run --probe")
@@ -459,7 +459,7 @@ def hf_stream(a):
 def probe(a):
     from datasets import load_dataset
     from PIL import Image
-    ds = load_dataset(a.hf_repo, split=a.split_name, streaming=True)
+    ds = load_dataset(a.hf_repo, a.hf_config, split=a.split_name, streaming=True)
     print("features:", ds.features)
     ex = next(iter(ds))
     for k, v in ex.items():
@@ -800,7 +800,9 @@ def selftest(a):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true"); ap.add_argument("--probe", action="store_true")
-    ap.add_argument("--hf_repo", default="logasja/mit-adobe-fivek"); ap.add_argument("--split_name", default="train")
+    ap.add_argument("--hf_repo", default="logasja/mit-adobe-fivek")
+    ap.add_argument("--hf_config", default="c", help="HF dataset config name (logasja/mit-adobe-fivek requires one of a-e; default c)")
+    ap.add_argument("--split_name", default="train")
     ap.add_argument("--in_col", default="original"); ap.add_argument("--tgt_col", default="c")
     ap.add_argument("--out", default="fivek_v2_out"); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--batch", type=int, default=32); ap.add_argument("--fake", type=int, default=0)
