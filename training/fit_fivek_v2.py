@@ -81,7 +81,8 @@ def ok2lin(lab):
 
 
 def lum(lin):
-    return (lin * YW).sum(-1)
+    w = YW if YW.device == lin.device else YW.to(lin.device)
+    return (lin * w).sum(-1)
 
 
 # Fallback-path utilities (MIT TIFF = 16-bit ProPhoto/ROMM, gamma 1.8; DNG via libraw) -----------------
