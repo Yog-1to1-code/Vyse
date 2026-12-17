@@ -1,5 +1,11 @@
 # Schema v2 Freeze — run_04_schema_v2
 
+> **run_05 addendum:** renders + `results.json` in this folder were regenerated
+> under the FiveK-parity parametrization (tone logit-gamma, Oklab-polar hsl
+> bands, EV vignette; see commit M16). Metrics unchanged in substance:
+> all stress/auto penalties 0.0, smudge 0.0, banding 0px (portrait stress
+> banding=7px, below trigger). The tables below describe the original run.
+
 Inputs `/Users/yogesh/Downloads/Vyse-testing` (5 photos) sha256-unchanged: **True**.
 run_01/run_02 (and run_03) untouched. Script: `scripts/run_phase4_v2_audit.py`;
 data: `results.json`. (Historical v1 runners `run_phase1_audit.py` /

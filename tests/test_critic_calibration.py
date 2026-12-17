@@ -69,7 +69,7 @@ def test_vignette_not_smudge():
     after = img * np.exp2(np.float32(-3.0) * dist2)[..., None]  # -1.5 EV at corners
     assert _P(img, after) < 0.05
     # gentle engine vignette (auto-branch magnitude) also clean
-    gentle = apply_op(img, EditOp(op="vignette", amount=-0.15, midpoint=0.65))
+    gentle = apply_op(img, EditOp(op="vignette", ev=-0.23))
     assert _P(img, gentle) < 0.05
 
 

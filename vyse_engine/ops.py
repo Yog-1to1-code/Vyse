@@ -13,7 +13,7 @@ import numpy as np
 
 from vyse_engine.masks import gaussian_blur, local_mask, resolve_mask
 from vyse_eye.oklab import (linear_srgb_to_oklab, oklab_to_linear_srgb,
-                            soft_clip01, smoothstep01, ss5)
+                            soft_clip01, smoothstep01)
 from vyse_mind.schema import EditOp
 
 
@@ -35,36 +35,34 @@ def op_exposure(img: np.ndarray, op: EditOp, inplace: bool = False) -> np.ndarra
 
 
 # 2 -------------------------------------------------------------- tone_curve
-def _tone_lut_delta(L: np.ndarray, op: EditOp) -> np.ndarray:
-    """Additive Oklab-L delta from zone weights (Gaussian bumps + endpoints)."""
-    def bump(centre, width):
-        return np.exp(-((L - centre) ** 2) / (2 * width ** 2))
-    # Semantics: every parameter is signed lift(+)/darken(-) for its zone.
-    delta = (
-        0.22 * op.shadows * bump(0.22, 0.16)
-        + 0.22 * op.highlights * bump(0.78, 0.16)
-        + 0.12 * op.whites * (L ** 4)
-        + 0.12 * op.blacks * ((1.0 - L) ** 4)
-    )
-    return delta.astype(np.float32, copy=False)
+def _ss(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
+    """Cubic smoothstep t^2(3-2t) on [e0, e1] — the exact curve used by the
+    fit_fivek_v2 mirror (its `ss`). Grade/tone bumps use this for parity."""
+    return smoothstep01((x - np.float32(e0)) / np.float32(e1 - e0))
+
+
+def _tone_curve_L(L: np.ndarray, op: EditOp) -> np.ndarray:
+    """Identifiable monotone curve (fit_fivek_v2 parity, exact mirror math):
+    y = sigmoid(exp(contrast) * logit(clamp(L)))
+        * exp(shadows*(1-ss(0,.5,y)) + highlights*ss(.5,.8,y)*(1-ss(.8,1,y)))
+        then matte lift m + (1-m)*y. Pinned f(0.5)=0.5 at contrast=0 bumps=0.
+    (a,b) are NOT scaled — chroma preserved absolutely, hue untouched."""
+    Lc = np.clip(L, np.float32(1e-4), np.float32(1.0 - 1e-4))
+    logit = np.log(Lc / (np.float32(1.0) - Lc))
+    y = np.float32(1.0) / (np.float32(1.0) + np.exp(-np.float32(np.exp(op.contrast)) * logit))
+    bump = (np.float32(op.shadows) * (np.float32(1.0) - _ss(0.0, 0.5, y))
+            + np.float32(op.highlights) * _ss(0.5, 0.8, y) * (np.float32(1.0) - _ss(0.8, 1.0, y)))
+    y = y * np.exp(bump)
+    if op.matte:
+        m = np.float32(op.matte)
+        y = m + (np.float32(1.0) - m) * y
+    return y.astype(np.float32, copy=False)
 
 
 def op_tone_curve(img: np.ndarray, op: EditOp) -> np.ndarray:
     lab = linear_srgb_to_oklab(img)
-    L = lab[..., 0]
-    # Phase-3: soft shoulder instead of hard clip — a hard L clip (and the old
-    # hard ratio cap) puts a C1 kink in smooth skies. Ratio is regularised
-    # ((newL+e)/(L+e)) so near-blacks don't get chroma amplified by a 1/L term;
-    # hue angle is preserved exactly (a,b scaled by the same factor).
-    new_L = soft_clip01(L + _tone_lut_delta(L, op), knee=0.05)
-    if op.matte:  # Schema-v2 black lift: out = m + (1-m)*curve(L); strictly monotone for m<1
-        m = np.float32(op.matte)
-        new_L = m + (np.float32(1.0) - m) * new_L
-    ratio = (new_L + np.float32(0.02)) / (L + np.float32(0.02))
-    ratio = (0.4 + 2.1 * soft_clip01((ratio - 0.4) / 2.1, knee=0.08)).astype(np.float32, copy=False)
     out = lab.copy()
-    out[..., 0] = new_L
-    out[..., 1] *= ratio; out[..., 2] *= ratio
+    out[..., 0] = _tone_curve_L(lab[..., 0], op)
     edited = oklab_to_linear_srgb(out)
     if op.scope == "global":
         return edited
@@ -84,66 +82,49 @@ def op_oklab_wb(img: np.ndarray, op: EditOp) -> np.ndarray:
 
 
 # 4 --------------------------------------------------------------- hsl_shift
-def _rgb_to_hsl(rgb: np.ndarray):
-    """Vectorised RGB->HSL on gamma-encoded float values. Returns H(deg),S,L."""
-    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    mx, mn = rgb.max(axis=-1), rgb.min(axis=-1)
-    L = (mx + mn) / 2.0
-    d = mx - mn
-    S = np.where(d == 0, 0.0, d / np.maximum(1.0 - np.abs(2 * L - 1), 1e-9))
-    S = np.clip(S, 0.0, 1.0)
-    H = np.zeros_like(L)
-    nz = d > 0
-    idx = (mx == r) & nz; H[idx] = (60.0 * (((g - b) / np.maximum(d, 1e-9)) % 6.0))[idx]
-    idx = (mx == g) & nz; H[idx] = (60.0 * (((b - r) / np.maximum(d, 1e-9)) + 2.0))[idx]
-    idx = (mx == b) & nz; H[idx] = (60.0 * (((r - g) / np.maximum(d, 1e-9)) + 4.0))[idx]
-    return H, S, L
+_BAND_ORDER = ("red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta")
+_BAND_CENTERS = np.array([30.0, 75.0, 120.0, 165.0, 210.0, 255.0, 300.0, 345.0], np.float32)
 
 
-def _hsl_to_rgb(H, S, L):
-    C = (1.0 - np.abs(2 * L - 1)) * S
-    X = C * (1.0 - np.abs((H / 60.0) % 2.0 - 1.0))
-    m = L - C / 2.0
-    rgb = np.zeros(H.shape + (3,), np.float32)
-    seg = (H // 60.0).astype(int) % 6
-    table = [(C, X, 0), (X, C, 0), (0, C, X), (0, X, C), (X, 0, C), (C, 0, X)]
-    for i, comps in enumerate(table):
-        sel = seg == i
-        if not sel.any():
-            continue
-        for ch, val in enumerate(comps):
-            # table mixes arrays (C/X) with scalar 0; broadcast scalars first
-            # (audit bug: `0[sel]` raised TypeError on any image hitting those segments)
-            v = np.full(H.shape, float(val), np.float32) if np.isscalar(val) else val
-            rgb[..., ch][sel] = v[sel]
-    return (rgb + m[..., None]).astype(np.float32, copy=False)
+def _band_hat(hue_deg: np.ndarray) -> np.ndarray:
+    """Triangular weights over the 8 Oklab hue bands (partition of unity),
+    shape (..., 8). Exact mirror of fit_fivek_v2.hat."""
+    d = (hue_deg[..., None] - _BAND_CENTERS + np.float32(180.0)) % np.float32(360.0) - np.float32(180.0)
+    return np.clip(np.float32(1.0) - np.abs(d) / np.float32(45.0), 0.0, None).astype(np.float32, copy=False)
 
 
 def op_hsl_shift(img: np.ndarray, op: EditOp) -> np.ndarray:
-    from vyse_eye.oklab import linear_to_srgb, srgb_to_linear
+    """Oklab-polar band shift (fit_fivek_v2 parity, exact mirror math).
 
-    # Phase-3 (run_03 sky-contour fix): the old code hard-clipped its input
-    # (`clip(img,0,None)`) and output (`clip(edited_gamma,0,1)`) to [0,1].
-    # After an exposure/wb lift, 4.6% of portrait pixels exceed 1.0; hsl_shift
-    # flattened them into a plateau *inside* the chain, and the plateau's
-    # wavy iso-boundary is the jagged sky contour seen in run_01/run_02.
-    # Now: soft shoulders in/out (C-infinity), so >1 excursions compress
-    # smoothly instead of clipping. Additionally the hue weight is gated by
-    # saturation (smoothstep): near-white/achromatic pixels have meaningless
-    # hue angles (H jumps between channels as max/min swap), and the old
-    # ungated weight turned that noise into patchy lightness/saturation
-    # shifts in hazy skies.
-    gamma = soft_clip01(linear_to_srgb(img), knee=0.06)  # HSL on display values, no hard clip
-    H, S, L = _rgb_to_hsl(gamma)
-    diff = np.abs(((H - op.hue_center + 180.0) % 360.0) - 180.0)
-    w_hue = np.exp(-(diff ** 2) / (2 * 60.0 ** 2)).astype(np.float32, copy=False)  # 60deg falloff
-    chroma_gate = smoothstep01((S - np.float32(0.02)) / np.float32(0.10))  # 0 at S<=.02, 1 at S>=.12
-    w = w_hue * chroma_gate
-    H2 = (H + w * op.delta_h) % 360.0
-    S2 = soft_clip01(S * (1.0 + w * op.delta_s), knee=0.06)
-    L2 = soft_clip01(L + w * op.delta_l * 0.5, knee=0.06)
-    edited_gamma = _hsl_to_rgb(H2.astype(np.float32, copy=False), S2.astype(np.float32, copy=False), L2.astype(np.float32, copy=False))
-    edited = srgb_to_linear(soft_clip01(edited_gamma, knee=0.06))
+    Per pixel: hue=atan2(b,a), chroma gate C/(C+0.03) (near-achromatic
+    pixels untouched — the Phase-3 hue-instability fix, now in the gated
+    form the fitter uses). Bands rotate (a,b) by dh deg, scale chroma by
+    exp(ds), shift L by dl; the "all" band adds ungated global s/h/l.
+    No internal clipping (Phase-3 preserved; gamut at export shoulder)."""
+    lab = linear_srgb_to_oklab(img)
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    C = np.sqrt(a * a + b * b + np.float32(1e-10))
+    hue = (np.degrees(np.arctan2(b, a)) % 360.0).astype(np.float32, copy=False)
+    w = _band_hat(hue) * (C / (C + np.float32(0.03)))[..., None]
+    dh = np.zeros_like(L); ds = np.zeros_like(L); dl = np.zeros_like(L)
+    sat_all = np.float32(0.0); h_all = np.float32(0.0); l_all = np.float32(0.0)
+    for bd in (op.bands or []):
+        if bd.band == "all":
+            sat_all += np.float32(bd.s); h_all += np.float32(bd.h); l_all += np.float32(bd.l)
+            continue
+        k = _BAND_ORDER.index(bd.band)
+        wk = w[..., k]
+        dh = dh + wk * np.float32(bd.h)
+        ds = ds + wk * np.float32(bd.s)
+        dl = dl + wk * np.float32(bd.l)
+    sc = np.exp(sat_all + ds)
+    th = np.radians(h_all + dh)
+    cos_t, sin_t = np.cos(th), np.sin(th)
+    out = lab.copy()
+    out[..., 0] = L + dl + l_all
+    out[..., 1] = (a * cos_t - b * sin_t) * sc
+    out[..., 2] = (a * sin_t + b * cos_t) * sc
+    edited = oklab_to_linear_srgb(out)
     if op.scope == "global":
         return edited
     return _blend_masked(img, edited, resolve_mask(op.scope, img, op.feather_px))
@@ -151,15 +132,15 @@ def op_hsl_shift(img: np.ndarray, op: EditOp) -> np.ndarray:
 
 # 5 ------------------------------------------------------------------- grade
 def op_grade(img: np.ndarray, op: EditOp) -> np.ndarray:
-    """3-way Oklab split-toning. Partition-of-unity C2 smootherstep weights
-    over L (pv = 0.5 + 0.2*bal); each zone shifts (a,b) along its hue unit
-    vector by w*c. No internal clipping — gamut handled by the export
-    soft shoulder, per Phase-3."""
+    """3-way Oklab split-toning. Partition-of-unity weights over L
+    (pv = 0.5 + 0.2*bal) using the cubic `ss` curve — exactly the
+    fit_fivek_v2 mirror (bal=0 => ss(.2,.5)/ss(.5,.8)). Each zone shifts
+    (a,b) along its hue unit vector by w*c. No internal clipping."""
     lab = linear_srgb_to_oklab(img)
     L = lab[..., 0]
     pv = np.float32(0.5 + 0.2 * op.bal)
-    w_sh = np.float32(1.0) - ss5(pv - np.float32(0.30), pv, L)
-    w_hi = ss5(pv, pv + np.float32(0.30), L)
+    w_sh = np.float32(1.0) - _ss(float(pv - np.float32(0.30)), float(pv), L)
+    w_hi = _ss(float(pv), float(pv + np.float32(0.30)), L)
     w_mid = (np.float32(1.0) - w_sh - w_hi).astype(np.float32, copy=False)
     out = lab.copy()
     for wgt, pt in ((w_sh, op.sh), (w_mid, op.mid), (w_hi, op.hi)):
@@ -209,24 +190,29 @@ def op_clarity_grain(img: np.ndarray, op: EditOp) -> np.ndarray:
 
 
 # 7 ---------------------------------------------------------------- vignette
+def _vignette_profile(h: int, w: int) -> np.ndarray:
+    """Mirror profile (fit_fivek_v2.vig_profile): r = hypot(x,y)/sqrt(2) with
+    x,y in [-1,1] endpoint-inclusive; ss(0.4, 1.0, r) cubic. Corner r=1."""
+    def axis(n):
+        if n <= 1:
+            return np.zeros(max(n, 1), np.float32)
+        return ((np.arange(n, dtype=np.float32) - np.float32((n - 1) / 2.0))
+                / np.float32((n - 1) / 2.0)).astype(np.float32, copy=False)
+    xs = axis(w); ys = axis(h)
+    r = np.hypot(ys[:, None], xs[None, :]) / np.float32(np.sqrt(2.0))
+    return _ss(0.4, 1.0, r)
+
+
 def op_vignette(img: np.ndarray, op: EditOp, inplace: bool = False) -> np.ndarray:
-    # Broadcast-axis distance: one HxW float32 buffer, reused in-place (Phase-2 RSS cut).
+    """EV vignette: factor = exp2(ev * profile). ev<0 darkens corners
+    (ev=-1.5 => -1.5 EV at the corners, 0 at centre)."""
     h, w = img.shape[:2]
-    xs = ((np.arange(w, dtype=np.float32) - (w - 1) / 2.0) / max(w / 2.0, 1.0)) ** 2
-    ys = ((np.arange(h, dtype=np.float32) - (h - 1) / 2.0) / max(h / 2.0, 1.0)) ** 2
-    dist = ys[:, None] + xs[None, :]
-    dist *= np.float32(0.5 + 0.5 * op.roundness)
-    np.sqrt(dist, out=dist)
-    dist -= np.float32(op.midpoint)
-    dist /= np.float32(max(1.0 - op.midpoint, 1e-6))
-    np.clip(dist, 0.0, 1.0, out=dist)
-    dist *= dist * (3.0 - 2.0 * dist)  # smoothstep falloff in-place
-    dist *= np.float32(op.amount)
-    dist += 1.0
+    prof = _vignette_profile(h, w)
+    factor = np.exp2(np.float32(op.ev) * prof)[..., None].astype(np.float32, copy=False)
     if inplace:
-        img *= dist[..., None]
+        img *= factor
         return img
-    return (img * dist[..., None]).astype(np.float32, copy=False)
+    return (img * factor).astype(np.float32, copy=False)
 
 
 OPS = {

@@ -120,8 +120,9 @@ def save_srgb_float32(img_srgb: np.ndarray, path) -> str:
     from vyse_eye.oklab import soft_shoulder_high
 
     # upper soft shoulder only (identity in shadows — see soft_shoulder_high);
+    # knee=0.15 matches fit_fivek_v2's soft_clip(0.85) exactly (parity).
     # final clip bounds the <0 crushed-black excursions.
-    arr = np.clip(soft_shoulder_high(np.asarray(img_srgb, dtype=np.float32), knee=0.06), 0.0, 1.0)
+    arr = np.clip(soft_shoulder_high(np.asarray(img_srgb, dtype=np.float32), knee=0.15), 0.0, 1.0)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     arr *= np.float32(255.0); arr += np.float32(0.5)  # in-place scale (no extra full-frame temp)

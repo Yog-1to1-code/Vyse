@@ -45,7 +45,7 @@ def export_cube(ops: list[EditOp], out_path, size: int = 32) -> tuple[str, list[
             skipped.append(f"{op.op}:{op.scope}")
             continue
         img = apply_op(img, op)
-    lut_gamma = np.clip(soft_shoulder_high(linear_to_srgb(img.reshape(-1, 3)), knee=0.06), 0.0, 1.0)
+    lut_gamma = np.clip(soft_shoulder_high(linear_to_srgb(img.reshape(-1, 3)), knee=0.15), 0.0, 1.0)
     lines = [f"TITLE \"Vyse LUT\"", f"LUT_3D_SIZE {size}"]
     for r, g, b in lut_gamma:
         lines.append(f"{r:.6f} {g:.6f} {b:.6f}")

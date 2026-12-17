@@ -45,10 +45,17 @@ def _ops_from_root(root) -> list[dict]:
     ev = _f(slider_el, "Exposure2012")
     if ev:
         ops.append({"op": "exposure", "scope": "global", "ev": max(-3.0, min(3.0, ev))})
-    curve = {k: (_f(slider_el, f"{k}2012") or 0.0) / 100.0
-             for k in ("Highlights", "Shadows", "Whites", "Blacks")}
-    if any(abs(v) > 0.01 for v in curve.values()):
-        ops.append({"op": "tone_curve", "scope": "global", **{k.lower(): max(-1, min(1, v)) for k, v in curve.items()}})
+    # Schema-v2 tone parametrization (contrast/shadows/highlights/matte):
+    # LR Shadows/Highlights sliders map x0.3 onto the bump multipliers;
+    # Whites/Blacks fold at half weight into highlights/shadows (no direct
+    # equivalent in the identifiable parametrization).
+    def _slider(k):
+        return (_f(slider_el, f"{k}2012") or 0.0) / 100.0
+    shadows = max(-0.3, min(0.3, _slider("Shadows") * 0.3 + _slider("Blacks") * 0.15))
+    highlights = max(-0.3, min(0.3, _slider("Highlights") * 0.3 + _slider("Whites") * 0.15))
+    if abs(shadows) > 0.003 or abs(highlights) > 0.003:
+        ops.append({"op": "tone_curve", "scope": "global",
+                    "shadows": shadows, "highlights": highlights})
     temp, tint = _f(slider_el, "Temperature"), _f(slider_el, "Tint")
     if temp is not None or tint is not None:
         # Kelvin 6500 neutral; ~30000K per Oklab-b unit (matches telemetry heuristic)
@@ -59,7 +66,12 @@ def _ops_from_root(root) -> list[dict]:
                         "delta_a": max(-0.3, min(0.3, da)), "delta_b": max(-0.3, min(0.3, db))})
     vig = _f(slider_el, "VignetteAmount") or _f(slider_el, "PostCropVignetteAmount")
     if vig:
-        ops.append({"op": "vignette", "scope": "global", "amount": max(-1, min(1, vig / 100.0))})
+        # LR vignette amount is a linear multiplier (1 + vig/100 at corners);
+        # Schema-v2 vignette is EV: ev = log2(multiplier), clamped to [-3, 1].
+        mult = max(0.05, 1.0 + vig / 100.0)
+        import math
+        ops.append({"op": "vignette", "scope": "global",
+                    "ev": max(-3.0, min(1.0, math.log2(mult)))})
     # split-toning/color grading -> grade (Schema v2). LR saturation is
     # 0..100; Vyse grade chroma is Oklab units 0..0.08 (~x0.0008 scale).
     st_sh_h, st_sh_s = _f(slider_el, "SplitToningShadowHue"), _f(slider_el, "SplitToningShadowSaturation")

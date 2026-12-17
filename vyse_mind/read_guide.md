@@ -103,12 +103,12 @@ tone_curve → hsl_shift → grade → local → clarity_grain → vignette.
 |----|--------|-------------|
 | `exposure` | `ev` −3..+3 | whole-frame gain; start here if global LL is off |
 | `oklab_wb` | `delta_a,delta_b` −0.3..+0.3 | tint/warmth, scoped (`subject_skin`) for split-tones |
-| `tone_curve` | `highlights,shadows,whites,blacks` −1..+1 (signed lift+/darken− per zone), `matte` 0..0.08 | roll off Zone IX/X, lift III–IV, protect blacks; `matte` = faded-film black lift |
-| `hsl_shift` | `hue_center` 0–360, `delta_h` −180..180°, `delta_s,delta_l` −1..+1 | one colour family only (sky/foliage) |
+| `tone_curve` | `contrast` −0.6..+0.6 (logit-gamma, pinned at mid-grey), `shadows,highlights` −0.3..+0.3 (exp bump multipliers), `matte` 0..0.08 | monotone curve: roll off Zone IX/X (`highlights`−), lift III–IV (`shadows`+), punch (`contrast`+); `matte` = faded-film black lift |
+| `hsl_shift` | `bands`: `[{band, h, s, l}]`, band ∈ `all,red,orange,yellow,green,cyan,blue,purple,magenta`; h −180..180°, s −1..1 (log sat), l −0.3..0.3 | one colour family only (sky/foliage); `all` = global saturation |
 | `grade` | `sh`,`mid`,`hi`: `{h: 0–360°, c: 0–0.08}`, `bal` −1..+1 | 3-way split-toning (cool shadows / warm highlights) |
 | `local` | `ev`, `shape`, optional `range {lo,hi,soft}` | gaze control. Shapes: `grad {from,to}` (ramp ≥0.15), `rad {c,r≥0.12}` (\|EV\|≤1.0), `sem {target: sky\|person\|skin\|bg}`, `cells {cells, intersect?}` — cells REQUIRES `range` or `intersect` (standalone cells rejected) |
 | `clarity_grain` | `micro_contrast` −1..+1, `grain_sigma` 0..0.5, `grain_seed` | texture pop or matched film grain |
-| `vignette` | `amount` −1..+1, `midpoint` 0..1, `roundness` 0..2 | natural optical framing |
+| `vignette` | `ev` −3..+1 (EV at corners; fixed profile) | natural optical framing; −0.2..−0.8 typical |
 
 `scope` (non-local ops): `global` (default), a mask name (`subject_skin`,
 `subject_body`, `sky`, `background`, `bright_distractions`), or a grid

@@ -44,14 +44,14 @@ def rep_dict(rep):
 STRESS_V2 = [
     EditOp(op="exposure", ev=0.3),
     EditOp(op="oklab_wb", delta_a=0.01, delta_b=0.02),
-    EditOp(op="tone_curve", highlights=-0.2, shadows=0.2, whites=-0.1, blacks=0.05, matte=0.03),
-    EditOp(op="hsl_shift", hue_center=210, delta_h=5, delta_s=0.1, delta_l=0.05),
+    EditOp(op="tone_curve", highlights=-0.2, shadows=0.2, contrast=0.15, matte=0.03),
+    EditOp(op="hsl_shift", bands=[{"band": "all", "s": 0.1}, {"band": "blue", "h": 5, "l": 0.02}]),
     EditOp(op="grade", sh={"h": 205, "c": 0.03}, mid={"h": 0, "c": 0.0},
            hi={"h": 55, "c": 0.025}, bal=0.0),
     EditOp(op="local", ev=-0.7, shape={"t": "grad", "from": [0.5, 0.0], "to": [0.5, 0.45]},
            range={"lo": 0.6, "hi": 1.0}),
     EditOp(op="clarity_grain", micro_contrast=0.3, grain_sigma=0.015, grain_seed=42),
-    EditOp(op="vignette", amount=-0.18, midpoint=0.65),
+    EditOp(op="vignette", ev=-0.28),
 ]
 
 results, hashes_before = {}, {}

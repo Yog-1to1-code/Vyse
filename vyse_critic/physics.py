@@ -292,6 +292,14 @@ def _smudge_at_res(y0: np.ndarray, y1: np.ndarray, l0: np.ndarray) -> tuple[floa
             dilated = _resize_field(dilated, h, w)
         S = np.float32(1.0) - ss5(np.float32(0.003), np.float32(0.010), dilated)
         sel = S > 0.5
+        # Exclude a sigma-wide border: polynomial extrapolation + reflect-
+        # padded Hessian manufacture definite curvature at edges (run_05:
+        # portrait/dusk stress responses peaked at x=0/y=0). Interior blobs
+        # (all calibration rows) are unaffected.
+        m = int(np.ceil(sigma))
+        if m > 0 and min(h, w) > 2 * m + 4:
+            sel[:m, :] = sel[-m:, :] = False
+            sel[:, :m] = sel[:, -m:] = False
         if sel.sum() < 50:
             continue
         vals = (S * resp)[sel]
@@ -419,9 +427,9 @@ def suggested_fix(rep: CriticReport) -> list[dict]:
     """One-step corrective ops hinted by the report (consumed by loop/MCP, not auto-applied silently)."""
     fixes = []
     if rep.highlight_clip_delta_pct > 2.0:
-        fixes.append({"op": "tone_curve", "scope": "global", "highlights": -0.35, "whites": -0.2})
+        fixes.append({"op": "tone_curve", "scope": "global", "highlights": -0.25})
     if rep.shadow_clip_delta_pct > 2.0:
-        fixes.append({"op": "tone_curve", "scope": "global", "shadows": 0.3, "blacks": 0.1})
+        fixes.append({"op": "tone_curve", "scope": "global", "shadows": 0.3})
     if any(i.kind == "skin_tone_drift" for i in rep.issues):
         fixes.append({"op": "oklab_wb", "scope": "subject_skin", "delta_a": -0.01, "delta_b": -0.02})
     if rep.halo_count > 0:

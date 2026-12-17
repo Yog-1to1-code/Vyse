@@ -27,11 +27,11 @@ or `{"edit_ops": [...]}`. Example:
 ```json
 [
   {"op": "exposure", "ev": 0.25},
-  {"op": "tone_curve", "scope": "global", "highlights": -0.35, "shadows": 0.20, "blacks": -0.08},
+  {"op": "tone_curve", "scope": "global", "contrast": 0.2, "highlights": -0.2, "shadows": 0.18, "matte": 0.03},
   {"op": "oklab_wb", "scope": "subject_skin", "delta_a": 0.01, "delta_b": 0.03},
   {"op": "local", "ev": -0.7, "shape": {"t": "grad", "from": [0.5, 0.0], "to": [0.5, 0.45]}, "range": {"lo": 0.6, "hi": 1.0}},
   {"op": "grade", "sh": {"h": 205, "c": 0.03}, "hi": {"h": 55, "c": 0.025}, "bal": 0.0},
-  {"op": "vignette", "scope": "global", "amount": -0.18, "midpoint": 0.65}
+  {"op": "vignette", "scope": "global", "ev": -0.28}
 ]
 ```
 

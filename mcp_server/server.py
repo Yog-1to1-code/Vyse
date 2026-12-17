@@ -58,13 +58,13 @@ def build_server():
         plans = []
         base = []
         if t.shadow_clip_pct > 2 or t.zone_pct[0] + t.zone_pct[1] > 15:
-            base.append(EditOp(op="tone_curve", shadows=0.3, blacks=0.1))
+            base.append(EditOp(op="tone_curve", shadows=0.3))
         if t.highlight_clip_pct > 1 or t.zone_pct[10] > 2:
-            base.append(EditOp(op="tone_curve", highlights=-0.35, whites=-0.2))
+            base.append(EditOp(op="tone_curve", highlights=-0.3))
         if not base:
             base.append(EditOp(op="exposure", ev=0.1))
         candidates = [base,
-                      base + [EditOp(op="vignette", amount=-0.15)],
+                      base + [EditOp(op="vignette", ev=-0.2)],
                       [EditOp(op="tone_curve", shadows=0.15, highlights=-0.15)]]
         from vyse_mind.schema import EditPlan
         res = select_best_branch(image_path, [EditPlan(edit_ops=c) for c in candidates])

@@ -59,5 +59,5 @@ def test_renderer_roundtrip_save(tmp_path):
     from vyse_engine.renderer import render_image
     img = synthetic_gamma()
     out = tmp_path / "out.png"
-    rendered = render_image(img, [EditOp(op="vignette", amount=-0.2)], str(out))
+    rendered = render_image(img, [EditOp(op="vignette", ev=-0.3)], str(out))
     assert out.exists() and rendered.shape == img.shape

@@ -32,6 +32,16 @@ def apply_ops(linear_rgb: np.ndarray, ops: Iterable[Union[EditOp, dict]], inplac
     return img.astype(np.float32, copy=False)
 
 
+def render_plan(linear_rgb: np.ndarray, plan) -> np.ndarray:
+    """Render an EditPlan (or op list) in canonical order -> linear float32.
+
+    Pre-quantization: no gamut shoulder/clip applied (mirrors
+    fit_fivek_v2.render() before its final soft_clip; parity harness
+    applies vyse_eye.oklab.soft_shoulder_high(knee=0.15) to both)."""
+    ops = plan.edit_ops if hasattr(plan, "edit_ops") else plan
+    return apply_ops(linear_rgb, ops)
+
+
 def render_image(source, ops, output_path=None) -> np.ndarray:
     """Render path/array -> linear float32 result; save gamma-sRGB if output_path given.
     Returns the linear float32 render (clip/quantise only happens in the file)."""
@@ -51,4 +61,4 @@ def load_ops_json(path) -> list[EditOp]:
     return [EditOp(**o) for o in data]
 
 
-__all__ = ["apply_ops", "canonical_sort", "render_image", "load_ops_json"]
+__all__ = ["apply_ops", "canonical_sort", "render_plan", "render_image", "load_ops_json"]

@@ -50,11 +50,11 @@ def main(argv=None) -> int:
         preview_gamma = preview_u8.astype(np.float32) / 255.0
         t = compute_telemetry(linear_srgb_to_oklab(_s2l(preview_gamma)))
         base = []
-        if t.shadow_clip_pct > 2: base.append(EditOp(op="tone_curve", shadows=0.3, blacks=0.1))
-        if t.highlight_clip_pct > 1: base.append(EditOp(op="tone_curve", highlights=-0.35, whites=-0.2))
+        if t.shadow_clip_pct > 2: base.append(EditOp(op="tone_curve", shadows=0.3))
+        if t.highlight_clip_pct > 1: base.append(EditOp(op="tone_curve", highlights=-0.3))
         if not base: base.append(EditOp(op="exposure", ev=0.1))
         res = select_best_branch(u8, [EditPlan(edit_ops=base),
-                                              EditPlan(edit_ops=base + [EditOp(op="vignette", amount=-0.15)]),
+                                              EditPlan(edit_ops=base + [EditOp(op="vignette", ev=-0.2)]),
                                               EditPlan(edit_ops=[EditOp(op="tone_curve", shadows=0.15, highlights=-0.15)])])
         save_srgb_float32(linear_to_srgb(res.winner.rendered_linear), args.out)
         print(res.summary()); print(f"auto-retouched -> {args.out} (branch {res.winner.index})")

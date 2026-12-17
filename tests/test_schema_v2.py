@@ -44,13 +44,15 @@ def test_rad_floor_and_ev_caps():
 def test_quantization():
     ops = quantize_ops([
         {"op": "exposure", "ev": 0.37},
-        {"op": "hsl_shift", "hue_center": 212, "delta_h": 7, "delta_s": 0.1234},
+        {"op": "hsl_shift", "bands": [{"band": "blue", "h": 12, "s": 0.234, "l": 0.031},
+                                    {"band": "all", "s": 0.1234}]},
         {"op": "grade", "sh": {"h": 207, "c": 0.034}, "hi": {"h": 55, "c": 0.025}},
         {"op": "local", "ev": -0.73, "shape": {"t": "grad", "from": [0.501, 0.0], "to": [0.5, 0.454]},
          "range": {"lo": 0.601, "hi": 1.0}},
     ])
     assert ops[0]["ev"] == 0.4
-    assert ops[1]["hue_center"] == 210.0 and ops[1]["delta_h"] == 5.0
+    assert ops[1]["bands"][0] == {"band": "blue", "h": 10.0, "s": 0.23, "l": 0.03}
+    assert ops[1]["bands"][1] == {"band": "all", "h": 0.0, "s": 0.12, "l": 0.0}
     assert ops[2]["sh"] == {"h": 205.0, "c": 0.03}
     assert ops[3]["ev"] == -0.7
     assert ops[3]["shape"]["from"] == [0.5, 0.0] and ops[3]["range"]["lo"] == 0.6
@@ -58,7 +60,7 @@ def test_quantization():
 
 def test_canonical_order_in_renderer():
     from vyse_engine.renderer import apply_ops, canonical_sort
-    plan = [EditOp(op="vignette", amount=-0.2), EditOp(op="exposure", ev=0.3),
+    plan = [EditOp(op="vignette", ev=-0.3), EditOp(op="exposure", ev=0.3),
             EditOp(op="tone_curve", shadows=0.2), EditOp(op="local", ev=0.3,
             shape={"t": "grad", "from": [0.5, 0.0], "to": [0.5, 0.5]})]
     names = [o.op for o in canonical_sort(plan)]

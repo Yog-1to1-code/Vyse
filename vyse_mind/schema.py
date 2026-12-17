@@ -15,6 +15,14 @@ and LoRA-2 (vyse-vision):
   * `tone_curve.matte` (black lift) added.
   * Parameter quantization for training/serialization: EV to 0.1, hue to
     5deg, chroma to 2 decimals (`quantize_ops`).
+  * FiveK parity revision (run_05): `tone_curve` adopts the identifiable
+    monotone parametrization (contrast/shadows/highlights/matte, pinned
+    f(0.5)=0.5 via logit-gamma + smooth bumps — whites/blacks removed);
+    `hsl_shift` adopts 8 Oklab hue bands + "all" global band
+    (`bands: [{band, h, s, l}]`, chroma-gated polar rotation/scale);
+    `vignette` is EV-based with the fixed mirror profile
+    (soft landing at r=0.4, amount/midpoint/roundness removed).
+    These match training/fit_fivek_v2.py's PyTorch mirror exactly.
 """
 from __future__ import annotations
 
@@ -49,6 +57,25 @@ def _check_xy(v, name: str):
     if len(v) != 2 or not all(0.0 <= x <= 1.0 for x in v):
         raise ValueError(f"{name} must be [x, y] in [0, 1], got {v!r}")
     return v
+
+
+HslBandName = Literal["all", "red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta"]
+
+# Oklab hue centres (deg) for the 8 bands — must match fit_fivek_v2 CENTERS.
+HSL_BAND_CENTERS = {"red": 30.0, "orange": 75.0, "yellow": 120.0, "green": 165.0,
+                    "cyan": 210.0, "blue": 255.0, "purple": 300.0, "magenta": 345.0}
+
+
+class HslBand(BaseModel):
+    """One Oklab hue-band adjustment for hsl_shift (polar: rotate by h deg,
+    scale chroma by exp(s), shift L by l; triangular hue weights with
+    chroma gate C/(C+0.03) in the engine). The "all" band is the global
+    saturation/rotation/lightness applied ungated."""
+    model_config = _Cfg
+    band: HslBandName
+    h: float = _rng("h(deg)", -180.0, 180.0)
+    s: float = _rng("s(log sat)", -1.0, 1.0)
+    l: float = _rng("l", -0.3, 0.3)
 
 
 class GradePoint(BaseModel):
@@ -116,20 +143,18 @@ class EditOp(BaseModel):
 
     # exposure / local
     ev: float = _rng("ev", -3.0, 3.0)
-    # tone_curve
-    highlights: float = _rng("highlights", -1.0, 1.0)
-    shadows: float = _rng("shadows", -1.0, 1.0)
-    whites: float = _rng("whites", -1.0, 1.0)
-    blacks: float = _rng("blacks", -1.0, 1.0)
+    # tone_curve: identifiable monotone parametrization (fit_fivek_v2 parity).
+    # contrast: logit-gamma exponent offset, pinned f(0.5)=0.5.
+    # shadows/highlights: exp-space bump multipliers. matte: black lift.
+    contrast: float = _rng("contrast", -0.6, 0.6)
+    highlights: float = _rng("highlights", -0.3, 0.3)
+    shadows: float = _rng("shadows", -0.3, 0.3)
     matte: float = Field(default=0.0, ge=0.0, le=0.08, description="black lift 0..0.08 (faded-film)")
     # oklab_wb
     delta_a: float = _rng("delta_a", -0.3, 0.3)
     delta_b: float = _rng("delta_b", -0.3, 0.3)
-    # hsl_shift
-    hue_center: float = Field(default=0.0, ge=0.0, le=360.0)
-    delta_h: float = _rng("delta_h(deg)", -180.0, 180.0)
-    delta_s: float = _rng("delta_s", -1.0, 1.0)
-    delta_l: float = _rng("delta_l", -1.0, 1.0)
+    # hsl_shift (8 Oklab bands + optional all)
+    bands: list[HslBand] | None = None
     # grade (3-way split-toning)
     sh: GradePoint | None = None
     mid: GradePoint | None = None
@@ -143,10 +168,8 @@ class EditOp(BaseModel):
     micro_contrast: float = _rng("micro_contrast", -1.0, 1.0)
     grain_sigma: float = Field(default=0.0, ge=0.0, le=0.5)
     grain_seed: int = 0
-    # vignette
-    amount: float = _rng("amount", -1.0, 1.0)
-    midpoint: float = Field(default=0.65, ge=0.0, le=1.0)
-    roundness: float = Field(default=1.0, ge=0.0, le=2.0)
+    # vignette: EV-based (ev field above; fixed mirror profile ss(0.4, 1.0, r),
+    # r corner-normalized). Negative ev darkens corners.
 
     @field_validator("scope")
     @classmethod
@@ -185,8 +208,11 @@ class EditOp(BaseModel):
         for k, v in d.items():
             if k in ("ev",):
                 out[k] = _round_to(v, 0.1)
-            elif k in ("hue_center", "delta_h"):
-                out[k] = _round_to(v, 5.0) % 360.0 if k == "hue_center" else _round_to(v, 5.0)
+            elif k == "bands" and isinstance(v, list):
+                out[k] = [{"band": b["band"],
+                           "h": _round_to(b.get("h", 0.0), 5.0),
+                           "s": round(float(b.get("s", 0.0)), 2),
+                           "l": round(float(b.get("l", 0.0)), 2)} for b in v]
             elif k in ("sh", "mid", "hi") and isinstance(v, dict):
                 out[k] = {"h": _round_to(v.get("h", 0.0), 5.0) % 360.0,
                           "c": round(float(v.get("c", 0.0)), 2)}
@@ -251,5 +277,6 @@ def parse_mind_response(text: str) -> EditPlan:
                     edit_ops=[EditOp(**o) for o in raw_ops])
 
 
-__all__ = ["SCHEMA_VERSION", "EditOp", "EditPlan", "GradePoint", "LocalRange", "LocalShape",
-           "parse_mind_response", "quantize_ops", "OpName", "SemTarget"]
+__all__ = ["SCHEMA_VERSION", "EditOp", "EditPlan", "GradePoint", "HslBand", "HSL_BAND_CENTERS",
+           "LocalRange", "LocalShape", "parse_mind_response", "quantize_ops", "OpName",
+           "SemTarget", "HslBandName"]

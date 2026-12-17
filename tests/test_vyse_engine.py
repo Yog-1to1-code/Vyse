@@ -21,10 +21,13 @@ def test_exposure_doubles():
 
 def test_tone_curve_shadows_lift():
     img = flat(0.1)
-    out = apply_op(img, EditOp(op="tone_curve", shadows=0.5))
+    out = apply_op(img, EditOp(op="tone_curve", shadows=0.3))
     assert float(out.mean()) > 0.1
-    out2 = apply_op(img, EditOp(op="tone_curve", highlights=-0.5))
+    out2 = apply_op(img, EditOp(op="tone_curve", highlights=-0.3))
     assert float(out2.mean()) <= 0.1 + 1e-6
+    # pinned at mid-grey: identity curve leaves L=0.5 unchanged
+    ident = apply_op(flat(0.18), EditOp(op="tone_curve"))
+    assert np.allclose(ident, flat(0.18), atol=1e-4)
 
 
 def test_oklab_wb_warms():
@@ -56,7 +59,7 @@ def test_grade_and_matte():
 
 
 def test_vignette_darkens_corners():
-    out = apply_op(flat(0.5), EditOp(op="vignette", amount=-0.5, midpoint=0.3))
+    out = apply_op(flat(0.5), EditOp(op="vignette", ev=-0.8))
     assert float(out[0, 0].mean()) < float(out[16, 16].mean())
 
 
@@ -69,11 +72,13 @@ def test_clarity_grain_deterministic_and_changes():
 
 
 def test_hsl_shift_all_hue_segments():
-    # regression: _hsl_to_rgb crashed on segments with scalar-0 channels (audit run_01)
+    # regression (audit run_01 hue-segment crash, now Oklab-polar bands):
+    # all six saturated primaries/secondaries must shift finitely
     from vyse_eye.oklab import srgb_to_linear
     colors = np.array([[1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 1, 1], [0, 0, 1], [1, 0, 1]], np.float32)
     img = srgb_to_linear(np.tile(colors[None, :, :], (4, 1, 1)).repeat(4, 0)).astype(np.float32)
-    out = apply_op(img, EditOp(op="hsl_shift", hue_center=210, delta_h=10, delta_s=0.2, delta_l=0.05))
+    out = apply_op(img, EditOp(op="hsl_shift", bands=[
+        {"band": "all", "s": 0.2}, {"band": "blue", "h": 10, "s": 0.1, "l": 0.05}]))
     assert out.shape == img.shape and np.isfinite(out).all()
     assert not np.allclose(out, img)
 
