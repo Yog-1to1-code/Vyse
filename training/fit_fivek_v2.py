@@ -418,7 +418,9 @@ def to_bucket(lin):                              # [H,W,3] -> fixed bucket by or
 
 def edge_corr(a, b, n=96):
     def g(x):
-        y = F.interpolate(lum(x)[None, None], size=(n, n), mode="area")[0, 0].clamp_min(1e-3).log()
+        # downscale BEFORE lum (linear ops commute) — full-res lum x8 rotations dominated prep time
+        y = F.interpolate(x.permute(2, 0, 1)[None], size=(n, n), mode="area")[0].permute(1, 2, 0)
+        y = lum(y).clamp_min(1e-3).log()
         return torch.cat([(y[:, 1:] - y[:, :-1]).flatten(), (y[1:] - y[:-1]).flatten()])
     ga, gb = g(a), g(b)
     ga, gb = ga - ga.mean(), gb - gb.mean()
@@ -487,8 +489,8 @@ def probe(a):
             print(k, "=", str(v)[:80])
 
 
-def prefetch(it, fn, n=6):                       # bounded decode-ahead (PIL releases the GIL); keeps streaming lazy
-    ex, q = ThreadPoolExecutor(2), deque()
+def prefetch(it, fn, n=8):                       # bounded decode-ahead (PIL releases the GIL); keeps streaming lazy
+    ex, q = ThreadPoolExecutor(4), deque()
     for item in it:
         q.append((item, ex.submit(fn, item)))
         if len(q) >= n:
