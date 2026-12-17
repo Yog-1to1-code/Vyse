@@ -448,20 +448,27 @@ def decode_srgb(b):
     return s2l(torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0))
 
 
-def hf_parquet_stream(a):
+def hf_parquet_stream(a, start_idx=0):
     """Local parquet fallback (Colab 2026-12-17): datasets streaming hung at
     first-row fetch even authenticated; direct shard download + pyarrow
     iteration is resumable and progress-visible. Yields same tuples as
-    hf_stream; idx = row enumeration (matches done_ids resume semantics)."""
+    hf_stream; idx = row enumeration (matches done_ids resume semantics).
+    start_idx fast-forwards whole files (resume rescans are O(remaining),
+    not O(done) — critical with ~35MB rows)."""
     import glob as _glob
     import pyarrow.parquet as pq
     paths = sorted(_glob.glob(a.parquet_path)) or [a.parquet_path]
     idx = 0
     for p in paths:
         pf = pq.ParquetFile(p)
+        n_rows = pf.metadata.num_rows
+        if idx + n_rows <= start_idx:  # whole file already processed
+            idx += n_rows
+            continue
         for batch in pf.iter_batches(batch_size=4):  # small: rows carry ~35MB of image bytes each
             for ex in batch.to_pylist():
-                yield idx, str(ex.get("id", ex.get("filename", idx))), ex[a.in_col]["bytes"], ex[a.tgt_col]["bytes"]
+                if idx >= start_idx:
+                    yield idx, str(ex.get("id", ex.get("filename", idx))), ex[a.in_col]["bytes"], ex[a.tgt_col]["bytes"]
                 idx += 1
 
 
@@ -628,7 +635,11 @@ def write_shard(out, n, recs):
 def run(a):
     os.makedirs(a.out, exist_ok=True)
     done, n_shard, buckets, dropped = done_ids(a.out), len(glob.glob(os.path.join(a.out, "shard_*.jsonl"))), {0: [], 1: []}, []
-    src = fake_stream(a.fake) if a.fake else (hf_parquet_stream(a) if getattr(a, "parquet_path", None) else hf_stream(a))
+    _start = 0
+    while _start in done:
+        _start += 1
+    src = fake_stream(a.fake) if a.fake else (
+        hf_parquet_stream(a, start_idx=_start) if getattr(a, "parquet_path", None) else hf_stream(a))
 
     def prep(item):
         # Memory fix (Colab OOM, run_05): decode+align+bucket INSIDE the
