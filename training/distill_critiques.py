@@ -102,16 +102,24 @@ def main():
         for line in out.read_text().splitlines():
             if line.strip():
                 r = json.loads(line); done[r["image"]] = r
+    # Resume-by-ID sqlite checkpoint (survives partial last line / file truncation).
+    from training.stream_dataset import CheckpointStore
+    store = CheckpointStore(out.parent / "distill_checkpoint.sqlite", flush_every=1)
+    done_ids = set(done) | store.processed_ids()
     root = Path(args.root)
-    with out.open("a") as fh:
-        for rec in records:
-            if rec.get("image") in done:
-                continue
-            prompt = build_prompt(rec, _after_photo_ir(rec, root))
-            vision, critique = parse_trace(call_teacher(prompt, args.model, base_url, api_key))
-            row = {"image": rec.get("image"), "vision": vision, "critique": critique}
-            fh.write(json.dumps(row) + "\n"); fh.flush()
-            print(f"distilled {row['image']}")
+    try:
+        with out.open("a") as fh:
+            for rec in records:
+                if rec.get("image") in done_ids:
+                    continue
+                prompt = build_prompt(rec, _after_photo_ir(rec, root))
+                vision, critique = parse_trace(call_teacher(prompt, args.model, base_url, api_key))
+                row = {"image": rec.get("image"), "vision": vision, "critique": critique}
+                fh.write(json.dumps(row) + "\n"); fh.flush(); os.fsync(fh.fileno())
+                store.mark_processed(row["image"], "distill")
+                print(f"distilled {row['image']}")
+    finally:
+        store.close()
     print(f"done -> {out}")
 
 

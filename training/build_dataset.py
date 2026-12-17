@@ -69,30 +69,45 @@ def load_traces(path: str | None) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--root", default=None, help="local photo+XMP root (omit with --manifest)")
+    ap.add_argument("--manifest", default=None, help="streamed manifest JSONL/URL (see training/stream_dataset.py)")
+    ap.add_argument("--out", required=True, help="train JSONL out (streamed mode: run dir's dataset_train.jsonl parent)")
     ap.add_argument("--traces", default=None, help="teacher traces JSONL from distill_critiques.py")
     ap.add_argument("--dropout", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--val-frac", type=float, default=0.05)
     args = ap.parse_args()
+    if args.manifest:
+        # Streamed mode: metadata upfront, pixels fetched/discarded per sample,
+        # sqlite-checkpointed resume, hash split. --out is the train file path;
+        # its parent is the run dir.
+        from training.stream_dataset import run_stream
+        stats = run_stream(args.manifest, Path(args.out).parent, limit=args.limit,
+                           seed=args.seed, dropout=args.dropout)
+        print(f"streamed: {json.dumps(stats)} -> {Path(args.out).parent}/dataset_train.jsonl (+_val, checkpoint_state.sqlite)")
+        return
+    if not args.root:
+        ap.error("--root required without --manifest")
     guide = READ_GUIDE.read_text()
     traces = load_traces(args.traces)
     records = _build_records(Path(args.root), dropout=args.dropout, seed=args.seed, with_photo_ir=True)
     if args.limit:
         records = records[: args.limit]
     chat = [to_chat_record(r, traces, guide) for r in records]
-    rng = random.Random(args.seed)
-    rng.shuffle(chat)
-    n_val = int(len(chat) * args.val_frac)
+    # Deterministic hash split by image id (same rule as streamed mode; no leakage across restarts).
+    from training.stream_dataset import split_for_id
+    val_rows = [r for r in chat if split_for_id(r.get("image") or "") == "val"]
+    train_rows = [r for r in chat if split_for_id(r.get("image") or "") == "train"]
+    n_val = len(val_rows)
+    chat = train_rows + val_rows
     out = Path(args.out); out.parent.mkdir(parents=True, exist_ok=True)
     val_path = out.with_name(out.stem + "_val" + out.suffix)
     with out.open("w") as fh:
-        for r in chat[n_val:]:
+        for r in train_rows:
             fh.write(json.dumps(r) + "\n")
     with val_path.open("w") as fh:
-        for r in chat[:n_val]:
+        for r in val_rows:
             fh.write(json.dumps(r) + "\n")
     n_auto = sum(r["intent"] == "[AUTO]" for r in chat)
     n_teacher = sum(r["trace_source"] == "teacher" for r in chat)

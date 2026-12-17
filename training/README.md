@@ -13,6 +13,24 @@ the notebook environment only.
 | `notebooks/02_vyse_train_sft_lora.ipynb` | 4-bit QLoRA SFT (NF4, r16/α32, completion-only loss), adapter zip + inference check |
 | `notebooks/03_vyse_train_grpo_rl.ipynb` | GRPO with Vyse-Engine+Critic verifiable rewards, final adapter + GGUF merge notes |
 
+## Streamed, resumable workflow (all stages)
+
+One Drive workspace root per run: `/content/drive/MyDrive/vyse_runs/<run_name>/`
+(Colab) or `/kaggle/working/vyse_runs/<run_name>/` (Kaggle).
+
+1. **Stream-compile** (`stream_dataset.py`, or `build_dataset.py --manifest`):
+   manifest (small metadata) upfront → per-image HTTP fetch (3 retries,
+   exponential backoff) → Photo-IR v2 in memory → bytes discarded. 1-step
+   prefetch queue (2 workers) overlaps download with GPU Eye. Outputs are
+   append-only `dataset_train.jsonl`/`dataset_val.jsonl` + `checkpoint_state.sqlite`
+   (flush+fsync every 25) + optional 512px JPEG previews for GRPO. Hash split
+   95/5 by image ID; failures → `failed_ids.jsonl`. Re-runs skip processed IDs.
+2. **Distill** (`distill_critiques.py`): same resume-by-ID sqlite checkpointing.
+3. **SFT/GRPO**: Trainer checkpoints in `<run>/sft_checkpoints|grpo_checkpoints`
+   (`save_steps=50`, `save_total_limit=2`, auto-resume latest unless `--fresh`),
+   `--init-adapter` for LoRA-2-from-LoRA-1, disk preflight (<2GB warning),
+   `metrics.jsonl` on Drive. See notebook cells.
+
 ## Scripts (notebooks are thin wrappers around these)
 
 1. **Parse** — `parse_xmp.py` (Lightroom/Darktable sidecars → ops),

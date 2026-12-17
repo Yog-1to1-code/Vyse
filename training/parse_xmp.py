@@ -21,8 +21,18 @@ def _f(el, name):
 
 
 def parse_xmp_file(path) -> list[dict]:
+    """Parse an XMP sidecar from a path, XML string, or binary file-like (streaming)."""
+    if isinstance(path, bytes):
+        tree = ET.fromstring(path.decode("utf-8", "replace"))
+        root = tree
+        return _ops_from_root(root)
+    if isinstance(path, str) and path.lstrip().startswith("<"):
+        return _ops_from_root(ET.fromstring(path))
     tree = ET.parse(path)
-    root = tree.getroot()
+    return _ops_from_root(tree.getroot())
+
+
+def _ops_from_root(root) -> list[dict]:
     # sliders may live on any rdf:Description element
     descs = [e for e in root.iter() if e.tag.endswith("Description")]
     slider_el = next((e for e in descs if _f(e, "Exposure2012") is not None or _f(e, "Shadows2012") is not None), descs[0] if descs else root)

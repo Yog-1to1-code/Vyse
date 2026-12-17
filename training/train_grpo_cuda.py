@@ -78,7 +78,24 @@ def compute_rewards(completions, image_paths=None, before_linears=None, target_o
     return out
 
 
-def smoke_test() -> dict:
+def disk_preflight(path: str | Path = ".") -> dict:
+    """Free-space check on the (Drive) mount; warns loudly below 2GB."""
+    import shutil
+    from pathlib import Path as _P
+    probe = _P(path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    usage = shutil.disk_usage(str(probe))
+    free_gb = usage.free / (1024 ** 3)
+    warn = free_gb < 2.0
+    msg = (f"WARNING: only {free_gb:.2f}GB free at {path} (<2GB) — checkpoints "
+           f"(save_total_limit=2) may still fill Drive; free space or change --out") if warn else \
+          f"disk ok: {free_gb:.1f}GB free at {path}"
+    print(msg)
+    return {"path": str(path), "free_gb": round(free_gb, 3), "warn_below_2gb": warn}
+
+
+def smoke_test(out_dir: str = "out/grpo", fresh: bool = False, init_adapter: str | None = None) -> dict:
     from vyse_eye.image_io import downscale_area
     img = np.zeros((64, 64, 3), np.float32)
     img[:, :] = [0.30, 0.40, 0.62]
@@ -90,7 +107,10 @@ def smoke_test() -> dict:
     bad = '<vision>x</vision><critique>y</critique><edit_ops>not json</edit_ops>'
     rewards = compute_rewards([good, bad], before_linears=[before, before])
     assert all(np.isfinite(rewards)) and rewards[0] > rewards[1], rewards
-    return {"rewards": [round(r, 4) for r in rewards], "smoke": "PASS"}
+    from training.train_sft_cuda import resolve_resume
+    return {"rewards": [round(r, 4) for r in rewards], "smoke": "PASS",
+            "disk": disk_preflight("."), "resume": resolve_resume(out_dir, fresh=fresh),
+            "init_adapter": init_adapter}
 
 
 def train(args) -> None:
@@ -107,23 +127,32 @@ def train(args) -> None:
     bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                              bnb_4bit_compute_dtype=torch.bfloat16 if use_bf16 else torch.float16,
                              bnb_4bit_use_double_quant=True)
+    disk_preflight(args.out)
     model = AutoModelForCausalLM.from_pretrained(BASE_MODEL, quantization_config=bnb, device_map="auto")
-    if args.adapter:
-        model = PeftModel.from_pretrained(model, args.adapter, is_trainable=True)
+    from training.train_sft_cuda import make_metrics_callback, resolve_resume
+    resume = resolve_resume(args.out, fresh=args.fresh)
+    init_adapter = args.init_adapter or args.adapter
     peft_cfg = None
-    if not args.adapter:
+    if resume["resume_from_checkpoint"]:
+        print(f"auto-resuming from {resume['resume_from_checkpoint']}")
+    elif init_adapter:
+        model = PeftModel.from_pretrained(model, init_adapter, is_trainable=True)
+        print(f"initialising from adapter {init_adapter}")
+    else:
         peft_cfg = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none",
                               task_type="CAUSAL_LM", target_modules="all-linear")
     ds = load_dataset("json", data_files=args.data)["train"]
-    # GRPO prompts: use build_dataset 'prompt' column; image/target columns ride along as extra kwargs if present.
     cfg = GRPOConfig(output_dir=args.out, per_device_train_batch_size=4, gradient_accumulation_steps=8,
                      num_generations=args.num_generations, max_completion_length=384,
                      learning_rate=1e-5, bf16=use_bf16, fp16=not use_bf16,
-                     gradient_checkpointing=True, optim="paged_adamw_8bit", report_to=[], seed=args.seed,
-                     save_steps=100, logging_steps=5)
+                     gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
+                     optim="paged_adamw_8bit", report_to=[], seed=args.seed, data_seed=args.seed,
+                     save_strategy="steps", save_steps=args.save_steps,
+                     save_total_limit=args.save_total_limit, logging_steps=5)
+    callbacks = [c for c in [make_metrics_callback(args.out)] if c is not None]
     trainer = GRPOTrainer(model=model, args=cfg, train_dataset=ds, reward_funcs=[compute_rewards],
-                          peft_config=peft_cfg, processing_class=tok)
-    trainer.train()
+                          peft_config=peft_cfg, processing_class=tok, callbacks=callbacks)
+    trainer.train(resume_from_checkpoint=resume["resume_from_checkpoint"] or False)
     trainer.save_model(args.out)
     print(f"saved GRPO adapter -> {args.out}")
 
@@ -131,14 +160,19 @@ def train(args) -> None:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=None)
-    ap.add_argument("--adapter", default=None, help="SFT adapter dir (default: fresh LoRA)")
+    ap.add_argument("--adapter", default=None, help="SFT adapter dir (alias of --init-adapter)")
+    ap.add_argument("--init-adapter", default=None, help="initialise LoRA from this adapter dir")
+    ap.add_argument("--fresh", action="store_true", help="ignore existing checkpoints in --out")
     ap.add_argument("--out", default="out/grpo")
     ap.add_argument("--num-generations", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--save-steps", type=int, default=50)
+    ap.add_argument("--save-total-limit", type=int, default=2)
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
     if args.smoke_test:
-        print(json.dumps(smoke_test(), indent=2))
+        print(json.dumps(smoke_test(out_dir=args.out, fresh=args.fresh,
+                                    init_adapter=args.init_adapter or args.adapter), indent=2, default=str))
         return
     if not args.data:
         ap.error("--data required (or use --smoke-test)")

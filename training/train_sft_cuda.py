@@ -43,6 +43,60 @@ def collate_check(records: list[dict], max_len: int = MAX_LEN_DEFAULT) -> dict:
             "token_note": "real token lengths measured in notebook 01 with the Qwen tokenizer (~render guide+IR2 < 1700 typ.)"}
 
 
+def find_latest_checkpoint(out_dir) -> Path | None:
+    """Latest HF Trainer checkpoint-<step> dir under out_dir (numeric max), or None."""
+    from pathlib import Path as _P
+    base = _P(out_dir)
+    if not base.exists():
+        return None
+    cands = []
+    for d in base.glob("checkpoint-*"):
+        try:
+            cands.append((int(d.name.split("-", 1)[1]), d))
+        except (ValueError, IndexError):
+            continue
+    return max(cands)[1] if cands else None
+
+
+def resolve_resume(out_dir, fresh: bool = False) -> dict:
+    """Pure resume decision (unit-testable without torch):
+    fresh -> start clean; latest checkpoint -> resume it; else None."""
+    if fresh:
+        return {"resume_from_checkpoint": None, "latest_checkpoint": None, "reason": "fresh"}
+    latest = find_latest_checkpoint(out_dir)
+    return {"resume_from_checkpoint": str(latest) if latest else None,
+            "latest_checkpoint": str(latest) if latest else None,
+            "reason": "latest-checkpoint" if latest else "no-checkpoint"}
+
+
+def make_metrics_callback(out_dir):
+    """TrainerCallback appending {step, loss, lr, grad_norm} to <out>/metrics.jsonl.
+    Returns None if transformers is unavailable (smoke/CPU paths)."""
+    try:
+        from transformers import TrainerCallback
+    except Exception:
+        return None
+    out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
+
+    class _Metrics(TrainerCallback):
+        def on_log(self, args_, state, control, logs=None, **kw):
+            if logs:
+                row = {"step": state.global_step, **{k: float(v) for k, v in logs.items()
+                                                    if isinstance(v, (int, float))}}
+                with open(out / "metrics.jsonl", "a") as fh:
+                    fh.write(json.dumps(row) + "\n")
+        def _clear(self, *a, **kw):
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+        on_save = _clear
+        on_evaluate = _clear
+    return _Metrics()
+
+
 def vram_plan() -> dict:
     try:
         import torch
@@ -55,10 +109,13 @@ def vram_plan() -> dict:
         return {"cuda": False, "dtype": "fp16 (fallback)", "note": f"torch probe: {exc}"}
 
 
-def smoke_test(data: str | None) -> dict:
+def smoke_test(data: str | None, out_dir: str = "out/sft", fresh: bool = False,
+               init_adapter: str | None = None) -> dict:
     records = load_records(data)
     info = collate_check(records)
     info.update(vram_plan())
+    info["resume"] = resolve_resume(out_dir, fresh=fresh)
+    info["init_adapter"] = init_adapter
     info["smoke"] = "PASS"
     return info
 
@@ -80,16 +137,29 @@ def train(args) -> None:
     model = AutoModelForCausalLM.from_pretrained(BASE_MODEL, quantization_config=bnb, device_map="auto")
     model.config.use_cache = False
     model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
-    peft_cfg = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
-                          target_modules="all-linear")
+    resume = resolve_resume(args.out, fresh=args.fresh)
+    peft_cfg = None
+    if resume["resume_from_checkpoint"]:
+        print(f"auto-resuming from {resume['resume_from_checkpoint']}")
+    elif args.init_adapter:
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(model, args.init_adapter, is_trainable=True)
+        print(f"initialising from adapter {args.init_adapter}")
+    else:
+        peft_cfg = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
+                              target_modules="all-linear")
     ds = load_dataset("json", data_files=args.data)["train"]
     cfg = SFTConfig(output_dir=args.out, per_device_train_batch_size=1, gradient_accumulation_steps=16,
                     num_train_epochs=args.epochs, learning_rate=1e-4, lr_scheduler_type="cosine",
-                    warmup_steps=20, logging_steps=10, save_steps=100, bf16=use_bf16, fp16=not use_bf16,
-                    gradient_checkpointing=True, optim="paged_adamw_8bit", max_length=args.max_len,
-                    completion_only_loss=True, report_to=[], seed=args.seed)
-    trainer = SFTTrainer(model=model, args=cfg, train_dataset=ds, peft_config=peft_cfg, processing_class=tok)
-    trainer.train()
+                    warmup_steps=20, logging_steps=10, save_strategy="steps", save_steps=args.save_steps,
+                    save_total_limit=args.save_total_limit, bf16=use_bf16, fp16=not use_bf16,
+                    gradient_checkpointing=True, gradient_checkpointing_kwargs={"use_reentrant": False},
+                    optim="paged_adamw_8bit", max_length=args.max_len,
+                    completion_only_loss=True, report_to=[], seed=args.seed, data_seed=args.seed)
+    callbacks = [c for c in [make_metrics_callback(args.out)] if c is not None]
+    trainer = SFTTrainer(model=model, args=cfg, train_dataset=ds, peft_config=peft_cfg,
+                         processing_class=tok, callbacks=callbacks)
+    trainer.train(resume_from_checkpoint=resume["resume_from_checkpoint"] or False)
     trainer.save_model(args.out)
     tok.save_pretrained(args.out)
     print(f"saved adapter -> {args.out}")
@@ -102,10 +172,15 @@ def main():
     ap.add_argument("--epochs", type=float, default=2.0)
     ap.add_argument("--max-len", type=int, default=MAX_LEN_DEFAULT)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--fresh", action="store_true", help="ignore existing checkpoints in --out")
+    ap.add_argument("--init-adapter", default=None, help="initialise LoRA from this adapter dir (e.g. vyse-base for vyse-vision)")
+    ap.add_argument("--save-steps", type=int, default=50)
+    ap.add_argument("--save-total-limit", type=int, default=2)
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
     if args.smoke_test:
-        print(json.dumps(smoke_test(args.data), indent=2))
+        print(json.dumps(smoke_test(args.data, out_dir=args.out, fresh=args.fresh,
+                                    init_adapter=args.init_adapter), indent=2))
         return
     if not args.data:
         ap.error("--data required (or use --smoke-test)")
