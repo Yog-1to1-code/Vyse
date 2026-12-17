@@ -457,7 +457,7 @@ def hf_parquet_stream(a):
     idx = 0
     for p in paths:
         pf = pq.ParquetFile(p)
-        for batch in pf.iter_batches(batch_size=32):
+        for batch in pf.iter_batches(batch_size=4):  # small: rows carry ~35MB of image bytes each
             for ex in batch.to_pylist():
                 yield idx, str(ex.get("id", ex.get("filename", idx))), ex[a.in_col]["bytes"], ex[a.tgt_col]["bytes"]
                 idx += 1
@@ -629,19 +629,24 @@ def run(a):
     src = fake_stream(a.fake) if a.fake else (hf_parquet_stream(a) if getattr(a, "parquet_path", None) else hf_stream(a))
 
     def prep(item):
+        # Memory fix (Colab OOM, run_05): decode+align+bucket INSIDE the
+        # prefetch worker so futures hold only tiny 288x192 buckets, not
+        # full-res float32 pairs (~300MB each x queue depth OOM-killed us).
         idx, key, bi, bt = item
-        if idx in done or (a.limit and idx >= a.limit): return idx, key, None, None
+        if idx in done or (a.limit and idx >= a.limit): return idx, key, None, None, 0.0
         li, lt = (bi, bt) if a.fake else (decode_srgb(bi), decode_srgb(bt))
-        return idx, key, li, lt
-    t0, n = time.time(), 0
-    for idx, key, li, lt in prefetch(src, prep):
-        if a.limit and idx >= a.limit: break
-        if li is None: continue
         lt, corr = align_pair(li, lt)
         if corr < a.min_corr:
-            dropped.append(dict(idx=idx, id=key, dropped="misaligned", align_corr=round(corr, 3))); continue
-        bi_, bt_ = to_bucket(li), to_bucket(lt)
-        b = buckets[int(li.shape[0] > li.shape[1])]
+            return idx, key, None, None, corr
+        return idx, key, to_bucket(li), to_bucket(lt), corr
+    t0, n = time.time(), 0
+    for idx, key, bi_, bt_, corr in prefetch(src, prep):
+        if a.limit and idx >= a.limit: break
+        if bi_ is None:
+            if corr < a.min_corr:
+                dropped.append(dict(idx=idx, id=key, dropped="misaligned", align_corr=round(corr, 3)))
+            continue
+        b = buckets[int(bi_.shape[0] > bi_.shape[1])]
         b.append((idx, key, bi_, bt_, corr))
         if len(b) >= a.batch:
             write_shard(a.out, n_shard, flush(b, a, n_shard) + dropped); n_shard += 1; n += len(b); b.clear(); dropped = []
