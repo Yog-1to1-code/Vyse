@@ -653,6 +653,25 @@ def run(a):
             return idx, key, None, None, corr
         return idx, key, to_bucket(li), to_bucket(lt), corr
     t0, n = time.time(), 0
+    # Async flush (run_05 speed): GPU fit of batch N overlaps CPU decode of
+    # batch N+1. Shard numbers assigned at submit; results gathered in order.
+    flush_ex = ThreadPoolExecutor(1)
+    pending = []  # (shard_no, future, n_items, dropped_snapshot)
+
+    def _submit(batch_items):
+        nonlocal n_shard
+        fut = flush_ex.submit(flush, list(batch_items), a, n_shard)
+        pending.append((n_shard, fut, len(batch_items), list(dropped)))
+        dropped.clear()
+        n_shard += 1
+
+    def _drain(block=True):
+        nonlocal n
+        while pending and (block or pending[0][1].done()):
+            sno, fut, cnt, dr = pending.pop(0)
+            write_shard(a.out, sno, fut.result() + dr); n += cnt
+            print(f"{n} photos, {(time.time() - t0) / max(n, 1):.2f}s/photo", flush=True)
+
     for idx, key, bi_, bt_, corr in prefetch(src, prep):
         if a.limit and idx >= a.limit: break
         if bi_ is None:
@@ -662,10 +681,12 @@ def run(a):
         b = buckets[int(bi_.shape[0] > bi_.shape[1])]
         b.append((idx, key, bi_, bt_, corr))
         if len(b) >= a.batch:
-            write_shard(a.out, n_shard, flush(b, a, n_shard) + dropped); n_shard += 1; n += len(b); b.clear(); dropped = []
-            print(f"{n} photos, {(time.time() - t0) / n:.2f}s/photo", flush=True)
+            _submit(b); b.clear()
+            _drain(block=False)
     for b in buckets.values():
-        if b: write_shard(a.out, n_shard, flush(b, a, n_shard) + dropped); n_shard += 1; dropped = []
+        if b: _submit(b)
+    _drain(block=True)
+    flush_ex.shutdown(wait=True)
     if dropped: write_shard(a.out, n_shard, dropped)
     print_summary(a.out)
     if getattr(a, "export_sft", True):
