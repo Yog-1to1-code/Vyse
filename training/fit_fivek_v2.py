@@ -445,6 +445,20 @@ def decode_srgb(b):
     return s2l(torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0))
 
 
+def hf_parquet_stream(a):
+    """Local parquet fallback (Colab 2026-12-17): datasets streaming hung at
+    first-row fetch even authenticated; direct shard download + pyarrow
+    iteration is resumable and progress-visible. Yields same tuples as
+    hf_stream; idx = row enumeration (matches done_ids resume semantics)."""
+    import pyarrow.parquet as pq
+    pf = pq.ParquetFile(a.parquet_path)
+    idx = 0
+    for batch in pf.iter_batches(batch_size=32):
+        for ex in batch.to_pylist():
+            yield idx, str(ex.get("id", ex.get("filename", idx))), ex[a.in_col]["bytes"], ex[a.tgt_col]["bytes"]
+            idx += 1
+
+
 def hf_stream(a):
     from datasets import load_dataset, Image as HFImage
     ds = load_dataset(a.hf_repo, a.hf_config, split=a.split_name, streaming=True)
@@ -608,7 +622,7 @@ def write_shard(out, n, recs):
 def run(a):
     os.makedirs(a.out, exist_ok=True)
     done, n_shard, buckets, dropped = done_ids(a.out), len(glob.glob(os.path.join(a.out, "shard_*.jsonl"))), {0: [], 1: []}, []
-    src = fake_stream(a.fake) if a.fake else hf_stream(a)
+    src = fake_stream(a.fake) if a.fake else (hf_parquet_stream(a) if getattr(a, "parquet_path", None) else hf_stream(a))
 
     def prep(item):
         idx, key, bi, bt = item
@@ -802,6 +816,7 @@ if __name__ == "__main__":
     ap.add_argument("--selftest", action="store_true"); ap.add_argument("--probe", action="store_true")
     ap.add_argument("--hf_repo", default="logasja/mit-adobe-fivek")
     ap.add_argument("--hf_config", default="c", help="HF dataset config name (logasja/mit-adobe-fivek requires one of a-e; default c)")
+    ap.add_argument("--parquet_path", default=None, help="local converted-parquet shard(s) file instead of HF streaming (fallback)")
     ap.add_argument("--split_name", default="train")
     ap.add_argument("--in_col", default="original"); ap.add_argument("--tgt_col", default="c")
     ap.add_argument("--out", default="fivek_v2_out"); ap.add_argument("--limit", type=int, default=0)
