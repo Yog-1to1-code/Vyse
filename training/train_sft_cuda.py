@@ -101,6 +101,7 @@ def training_kwargs(out_dir, epochs: float = 2.0, max_steps: int = 0,
         data_seed=int(seed),
         remove_unused_columns=False,
         dataloader_num_workers=0,
+        prediction_loss_only=True,  # eval never materializes full-vocab logits (VRAM)
     )
     if max_steps and int(max_steps) > 0:
         kw["max_steps"] = int(max_steps)
@@ -231,6 +232,19 @@ def load_records(path: str | None, dummy: int = 8) -> list[dict]:
 
 def _record_chars(r: dict) -> int:
     return sum(len(m.get("content") or "") for m in (r.get("messages") or []))
+
+
+def select_records(records, limit: int = 0, include_longest: bool = True) -> list:
+    """Deterministic subset for smoke/eval-cost control: evenly spaced rows,
+    always including the longest (worst-case seq len -> VRAM bound) record.
+    limit<=0 or >=len returns the records unchanged."""
+    n = len(records)
+    if not limit or limit <= 0 or limit >= n:
+        return list(records)
+    idx = {round(i * (n - 1) / max(1, limit - 1)) if limit > 1 else 0 for i in range(limit)}
+    if include_longest:
+        idx.add(max(range(n), key=lambda i: _record_chars(records[i])))
+    return [records[i] for i in sorted(idx)]
 
 
 def validate_records(records, name: str) -> None:
@@ -531,11 +545,14 @@ def train(args) -> None:
     else:
         peft_cfg = LoraConfig(**lora_config_dict())
 
-    train_recs = load_records(args.data)
+    train_recs = select_records(load_records(args.data), args.train_limit)
+    print(f"train rows used: {len(train_recs)} (limit={args.train_limit})", flush=True)
     train_ds = SFTTokenDataset(train_recs, tok, args.max_len)
     eval_ds = None
     if args.val_data:
-        eval_ds = SFTTokenDataset(load_records(args.val_data), tok, args.max_len)
+        eval_recs = select_records(load_records(args.val_data), args.eval_limit)
+        print(f"eval rows used: {len(eval_recs)} (limit={args.eval_limit})", flush=True)
+        eval_ds = SFTTokenDataset(eval_recs, tok, args.max_len)
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
 
     targs = TrainingArguments(**training_kwargs(
@@ -543,6 +560,12 @@ def train(args) -> None:
         save_steps=args.save_steps, save_total_limit=args.save_total_limit,
         seed=args.seed, learning_rate=args.lr))
     callbacks = [c for c in [make_telemetry_callback(args.out)] if c is not None]
+    import inspect
+    if peft_cfg is not None and "peft_config" not in inspect.signature(Trainer.__init__).parameters:
+        # older transformers: wrap here instead of via Trainer's peft_config
+        from peft import get_peft_model
+        model = get_peft_model(model, peft_cfg)
+        peft_cfg = None
     trainer = Trainer(model=model, args=targs, train_dataset=train_ds, eval_dataset=eval_ds,
                       peft_config=peft_cfg, processing_class=tok,
                       data_collator=lambda b: collate_fn(b, pad_id), callbacks=callbacks)
@@ -566,6 +589,10 @@ def main():
     ap.add_argument("--init-adapter", default=None, help="initialise LoRA from this adapter dir (e.g. vyse-base for vyse-vision)")
     ap.add_argument("--save-steps", type=int, default=50)
     ap.add_argument("--save-total-limit", type=int, default=3)
+    ap.add_argument("--train-limit", type=int, default=0,
+                    help="deterministic subset incl. longest record (smoke runs); 0 = all")
+    ap.add_argument("--eval-limit", type=int, default=0,
+                    help="deterministic eval slice incl. longest record; 0 = all val rows")
     ap.add_argument("--expect-train", type=int, default=None)
     ap.add_argument("--expect-val", type=int, default=None)
     ap.add_argument("--smoke-test", action="store_true", help="token-free CPU structural check, no downloads")

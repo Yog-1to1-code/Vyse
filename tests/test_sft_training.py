@@ -10,7 +10,7 @@ from training.train_sft_cuda import (
     ABORT_GRAD_NORM, ABORT_VMRSS_GB, MIN_FREE_GB, PreflightError,
     SFTTokenDataset, build_example, chat_template_kwargs, collate_check,
     collate_fn, lora_config_dict, load_records, preflight, select_precision,
-    telemetry_violations, training_kwargs,
+    select_records, telemetry_violations, training_kwargs,
 )
 from vyse_mind.inference import build_prompt, chat_template_kwargs as inf_kwargs
 
@@ -134,6 +134,7 @@ def test_training_kwargs_t4_safe():
     assert kw["eval_strategy"] == "steps" and kw["load_best_model_at_end"] is True
     assert kw["metric_for_best_model"] == "eval_loss"
     assert kw["logging_steps"] == 10 and kw["max_grad_norm"] == 1.0
+    assert kw["prediction_loss_only"] is True
     kw_bf = training_kwargs("out", precision="bf16", max_steps=15)
     assert kw_bf["bf16"] is True and kw_bf["fp16"] is False and kw_bf["max_steps"] == 15
 
@@ -208,6 +209,14 @@ def test_preflight_fails_on_invalid_plan(tmp_path):
 
 def test_min_free_default_is_5gb():
     assert MIN_FREE_GB == 5.0
+
+
+def test_select_records_includes_longest():
+    recs = [make_record(ir="x")] * 10
+    recs[7] = make_record(ir="y" * 5000)
+    sel = select_records(recs, 4)
+    assert 4 < len(sel) <= 5 and recs[7] in sel  # longest always present
+    assert select_records(recs, 0) == recs
 
 
 # ---------------- telemetry hard aborts ---------------- #
