@@ -1209,9 +1209,13 @@ def flush(items, a, shard_no=None, preview_dir=None, preview_sink=None):
     inp = torch.stack([it[2] for it in items]).to(DEV)
     tgt = torch.stack([it[3] for it in items]).to(DEV)
     tol = getattr(a, "early_stop_tol", EARLY_STOP_TOL)
+    _t0 = time.time()
     q, st = _fit_with_split(inp, tgt, early_stop_tol=tol)
+    _phase_timings(a)["fit_s"] += time.time() - _t0
     eye_bs = getattr(a, "eye_batch_size", 16)
+    _t0 = time.time()
     pir = photo_ir_and_telemetry_batch(list(inp), batch_size=eye_bs)
+    _phase_timings(a)["eye_s"] += time.time() - _t0
     recs = []
     for i, (idx, key, _, _, corr) in enumerate(items):
         # Photo-IR on the decoded input bucket (already in memory this pass)
@@ -1826,9 +1830,63 @@ def preflight(a, descs, final_out):
     return report
 
 
-def _telemetry_line(shard_id, records, seconds, tmp_dirs=()):
+_GPU_STATS_TRIED = False
+_GPU_STATS_VAL = ("?", "?")
+
+
+def _parse_gpu_csv(text):
+    """Parse 'nvidia-smi --query-gpu=temperature.gpu,clocks.sm' csv output."""
+    try:
+        parts = [p.strip() for p in str(text).split(",")]
+        return int(float(parts[0])), int(float(parts[1]))
+    except Exception:
+        return ("?", "?")
+
+
+def _gpu_stats():
+    """(gpu_temp_C, gpu_clock_MHz) — one cheap read per shard boundary.
+    pynvml if available, else a single nvidia-smi query; '?' when neither."""
+    global _GPU_STATS_TRIED, _GPU_STATS_VAL
+    if _GPU_STATS_TRIED:
+        return _GPU_STATS_VAL
+    _GPU_STATS_TRIED = True
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+        h = pynvml.nvmlDeviceGetHandleByIndex(0)
+        _GPU_STATS_VAL = (pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU),
+                          pynvml.nvmlDeviceGetClockInfo(h, pynvml.NVML_CLOCK_SM))
+        return _GPU_STATS_VAL
+    except Exception:
+        pass
+    try:
+        import subprocess as _sp
+        r = _sp.run(["nvidia-smi", "--query-gpu=temperature.gpu,clocks.sm",
+                     "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
+        _GPU_STATS_VAL = _parse_gpu_csv(r.stdout)
+    except Exception:
+        _GPU_STATS_VAL = ("?", "?")
+    return _GPU_STATS_VAL
+
+
+def _phase_timings(a):
+    """Per-shard phase accumulator on the args namespace (fit_s/eye_s are
+    incremented inside flush(); reset by the driver each shard)."""
+    t = getattr(a, "_timings", None)
+    if t is None:
+        t = {"fit_s": 0.0, "eye_s": 0.0}
+        try:
+            a._timings = t
+        except Exception:
+            pass
+    return t
+
+
+def _telemetry_line(shard_id, records, seconds, tmp_dirs=(), phases=None):
     """One structured telemetry line per shard:
-    shard=<id> records=<n> s/photo=<x> VmRSS_GB=<x> arrow_MB=<x> vram_GB=<x> tmp_GB=<x>"""
+    shard=<id> records=<n> s/photo=<x> VmRSS_GB=<x> arrow_MB=<x> vram_GB=<x> tmp_GB=<x>
+    dl_s=<download-blocked> dec_s=<decode+align+preview> eye_s=<batched Photo-IR>
+    fit_s=<staged fit> commit_s=<Drive commit> gpu_C=<temp> gpu_MHz=<sm clock>"""
     try:
         vm = next(l.split()[1] for l in open("/proc/self/status") if l.startswith("VmRSS"))
         vm_txt = f"{int(vm) / 1e6:.2f}"   # VmRSS is in kB
@@ -1853,9 +1911,14 @@ def _telemetry_line(shard_id, records, seconds, tmp_dirs=()):
                     tmp_bytes += os.path.getsize(os.path.join(root, fn))
                 except OSError:
                     pass
+    ph = phases or {}
+    gc, gm = _gpu_stats()
     line = (f"TELEMETRY shard={shard_id} records={records} "
             f"s/photo={seconds / max(int(records), 1):.2f} VmRSS_GB={vm_txt} "
-            f"arrow_MB={arrow_txt} vram_GB={vram_txt} tmp_GB={tmp_bytes / 1e9:.2f}")
+            f"arrow_MB={arrow_txt} vram_GB={vram_txt} tmp_GB={tmp_bytes / 1e9:.2f} "
+            f"dl_s={float(ph.get('dl_s', 0)):.1f} dec_s={float(ph.get('dec_s', 0)):.1f} "
+            f"eye_s={float(ph.get('eye_s', 0)):.1f} fit_s={float(ph.get('fit_s', 0)):.1f} "
+            f"commit_s={float(ph.get('commit_s', 0)):.1f} gpu_C={gc} gpu_MHz={gm}")
     print(line, flush=True)
     return line
 
@@ -1945,11 +2008,17 @@ def run_shard_driver(a, descs, staging_dir):
             fut = futures.pop(pos, None)
             if fut is None:
                 fut = dl_ex.submit(download_shard_descriptor, desc, a.tmp_parquet_dir)
+            _dl_t0 = time.time()
             path = fut.result()
+            dl_s = time.time() - _dl_t0
             _ensure_ahead(pos + 1, row_start + int(rows_known(pos, desc))
                           if rows_known(pos, desc) else None)
+            a._timings = {"fit_s": 0.0, "eye_s": 0.0}
             shard_t0 = time.time()
             res = process_parquet_file(path, pos, a, done, staging_dir, preview_dir, row_start)
+            shard_wall = time.time() - shard_t0
+            _phases = dict(_phase_timings(a))
+            _commit_t0 = time.time()
             done |= res["idxs"]
             if res["complete"] and res["shortcut"]:
                 record_parquet_rows(final_out, pos, res["rows"])
@@ -1972,10 +2041,14 @@ def run_shard_driver(a, descs, staging_dir):
                         os.remove(p)
                     except OSError:
                         pass
+            _phases["commit_s"] = time.time() - _commit_t0 if res["complete"] and not res["shortcut"] else 0.0
+            _phases["dl_s"] = dl_s
+            _phases["dec_s"] = max(0.0, shard_wall - _phases.get("fit_s", 0.0) - _phases.get("eye_s", 0.0))
             _memory_hygiene()
             _telemetry_line(pos, res["rows"] if res["shortcut"] else len(res["idxs"]),
                             time.time() - shard_t0,
-                            tmp_dirs=[getattr(a, "tmp_parquet_dir", "/tmp/vyse_parquet"), staging_dir])
+                            tmp_dirs=[getattr(a, "tmp_parquet_dir", "/tmp/vyse_parquet"), staging_dir],
+                            phases=_phases)
             row_start += res["rows"]
             pos += 1
             if not res["complete"]:

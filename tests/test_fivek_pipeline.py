@@ -440,6 +440,18 @@ def test_export_uses_stored_traces_and_compact_ir(tmp_path):
     assert "Zones % (rounded)" not in row["messages"][1]["content"]
 
 
+# ---------------------------------------------------------------- telemetry phases (run_05d)
+def test_telemetry_line_includes_phases_and_gpu(tmp_path):
+    line = fit._telemetry_line(7, 80, 140.0, tmp_dirs=[str(tmp_path)],
+                               phases={"dl_s": 3.0, "dec_s": 50.0, "eye_s": 5.0,
+                                       "fit_s": 80.0, "commit_s": 2.0})
+    for frag in ("dl_s=3.0", "dec_s=50.0", "eye_s=5.0", "fit_s=80.0", "commit_s=2.0",
+                 "gpu_C=", "gpu_MHz="):
+        assert frag in line
+    assert fit._parse_gpu_csv("55, 1395") == (55, 1395)
+    assert fit._parse_gpu_csv("garbage") == ("?", "?")
+
+
 # ---------------------------------------------------------------- notebook launch env
 def test_notebook_enforces_tmp_and_arena():
     txt = (ROOT / "notebooks" / "01_vyse_prepare_data.ipynb").read_text()
