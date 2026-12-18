@@ -3,8 +3,8 @@
 Design (16GB-safe):
   * NF4 4-bit base (bitsandbytes) + LoRA r=16, alpha=32, all-linear, dropout .05
   * bf16 if torch.cuda.is_bf16_supported() else fp16 (P100/T4-safe)
-  * gradient checkpointing, paged_adamw_8bit, seq len 1024 (Photo-IR v2 <650 tok
-    + guide prompt — guide is ~900 tok standalone… see --max-len note), eff. batch 16
+  * gradient checkpointing, paged_adamw_8bit, seq len 3072 (measured V7 format:
+    guide ~0.74k + Photo-IR ~1.1k + completion; pilot p95 2618 / max 2837), eff. batch 16
   * completion_only_loss: prompt/completion columns from build_dataset.py
 
 --smoke-test: validates data collation + length stats + VRAM plan on CPU with
@@ -20,7 +20,7 @@ import json
 from pathlib import Path
 
 BASE_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
-MAX_LEN_DEFAULT = 2048  # guide(~0.9k) + Photo-IR v2(<650) + completion(~200) fits 2048
+MAX_LEN_DEFAULT = 3072  # locked run_05c from exact BPE on regenerated pilot train: p50=2309 p95=2618 max=2837 (V7 compact format)
 
 
 def load_records(path: str | None, dummy: int = 8) -> list[dict]:
