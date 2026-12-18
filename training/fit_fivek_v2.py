@@ -604,15 +604,21 @@ def parquet_row_count(path):
     return pq.ParquetFile(str(path), memory_map=False).metadata.num_rows
 
 
-def iter_parquet_rows(path, in_col, tgt_col, batch_size=4):
-    """Yield (key, in_bytes, tgt_bytes) per row of ONE parquet file, streamed
-    via iter_batches (never a materialized whole-shard table). Small batches:
-    each row carries ~35MB of image bytes. Arrow pool pages are released
-    back to the OS after every batch."""
+def iter_parquet_rows(path, in_col, tgt_col, batch_size=1):
+    """Yield (key, in_bytes, tgt_bytes) per row of ONE parquet file via a
+    streaming dataset scanner (batch_size=1, use_threads=False, only the
+    needed columns). NOT ParquetFile.iter_batches: FiveK shards are a single
+    80-row row group, and iter_batches materializes the whole row group's
+    column chunks (measured Arrow pool peak 6.35GB at batch_size=1!) while
+    the scanner streams row-by-row at ~0MB pool. Row refs are dropped and
+    the pool released after every batch."""
     import pyarrow as pa
-    import pyarrow.parquet as pq
-    pf = pq.ParquetFile(str(path), memory_map=False)
-    for batch in pf.iter_batches(batch_size=batch_size):
+    import pyarrow.dataset as ds
+    dataset = ds.dataset(str(path), format="parquet")
+    cols = [c for c in dict.fromkeys([in_col, tgt_col, "id", "filename"])
+            if c in dataset.schema.names]
+    scanner = dataset.scanner(columns=cols, batch_size=1, use_threads=False)
+    for batch in scanner.to_reader():
         rows = batch.to_pylist()
         for ex in rows:
             yield (str(ex.get("id", ex.get("filename", ""))),

@@ -336,6 +336,13 @@ def test_fivek_full_spec_first_last():
         "c/train-00000-of-00044.parquet", "c/train-00001-of-00044.parquet"]
 
 
+# ---------------------------------------------------------------- scanner streaming (run_05c RSS root cause)
+def test_parquet_rows_use_streaming_scanner_not_iter_batches():
+    src = inspect.getsource(fit.iter_parquet_rows)
+    assert "scanner" in src and "iter_batches" not in src
+    assert "use_threads=False" in src
+
+
 # ---------------------------------------------------------------- notebook launch env
 def test_notebook_enforces_tmp_and_arena():
     txt = (ROOT / "notebooks" / "01_vyse_prepare_data.ipynb").read_text()
