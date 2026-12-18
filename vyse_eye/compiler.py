@@ -58,21 +58,22 @@ def _downscale_for_analysis(srgb: np.ndarray, max_dim: int) -> np.ndarray:
 
 
 def _v2_header(ir_w, ir_h, telemetry, layers, grid, depth_separation, layer_method) -> str:
-    """Readable ASCII Photo-IR v2 header (natural digits, no packing).
+    """Compact ASCII Photo-IR v2 header (natural digits, no packing).
 
-    Grid legend + zones + clipping + region WB + key light + layers.
-    Zone-X band (L>=0.91) is NOT clipping (clip = L>=0.995 / L<=0.005)."""
+    Run_05c BPE compression (measured V7 on CPU: total prompt+completion
+    p95 5187 -> 2631 tokens): terse labels defined in the read guide;
+    Zone-X band (L>=0.91) is NOT clipping (clip = L>=0.995 / L<=0.005);
+    extremes/legend lines dropped (guide carries the legend)."""
     from vyse_eye.telemetry import ZONE_NAMES
     t = telemetry
     method = "neural" if layer_method != "heuristic_fallback" else "heuristic"
     zones = " ".join(f"{n}:{round(float(z))}" for n, z in zip(ZONE_NAMES, t.zone_pct))
     lines = [
         f"Photo-IR v2 {ir_w}x{ir_h} layers={method}",
-        f"Zones % (rounded) {zones}",
-        f"Clip shadow {t.shadow_clip_pct:.1f}% highlight {t.highlight_clip_pct:.1f}% "
-        f"(Zone X band starts L=0.91, not clipped)",
-        f"Oklab mean L{t.mean_lab[0]:.3f} a{t.mean_lab[1]:+.3f} b{t.mean_lab[2]:+.3f} "
-        f"~{t.est_kelvin:.0f}K (a=tint, b=warmth)",
+        f"Zones {zones}",
+        f"Clip sh {t.shadow_clip_pct:.1f}% hi {t.highlight_clip_pct:.1f}%",
+        f"Mean L{t.mean_lab[0]:.3f} a{t.mean_lab[1]:+.3f} b{t.mean_lab[2]:+.3f} "
+        f"~{t.est_kelvin:.0f}K",
     ]
     def _wb(name):
         r = (t.region_wb or {}).get(name, {})
@@ -83,12 +84,12 @@ def _v2_header(ir_w, ir_h, telemetry, layers, grid, depth_separation, layer_meth
         return f"{short.get(name, name)} {r['est_kelvin']}K"
     _short = {"subject_skin": "skin", "subject_body": "body", "sky": "sky", "background": "bg", "bright_distractions": "bright"}
     lines.append("RegionWB " + " | ".join(_wb(n) for n in ("subject_skin", "subject_body", "sky", "background")))
-    lines.append(f"Skin {t.skin_pct:.1f}% (Lab on skin layer line)")
+    lines.append(f"Skin {t.skin_pct:.1f}%")
     k = t.key_light or {}
     if k.get("azimuth_deg") is None:
-        lines.append(f"Key diffuse/ambiguous confidence {k.get('confidence', 0):.2f}")
+        lines.append(f"Key diffuse cf {k.get('confidence', 0):.2f}")
     else:
-        lines.append(f"Key directional azimuth {k['azimuth_deg']:.0f} elevation {k['elevation_deg']:.0f} confidence {k.get('confidence', 0):.2f}")
+        lines.append(f"Key az {k['azimuth_deg']:.0f} el {k['elevation_deg']:.0f} cf {k.get('confidence', 0):.2f}")
     for lay in layers:
         if lay.bbox is None:
             lines.append(f"{_short[lay.name]}: absent")
@@ -98,14 +99,37 @@ def _v2_header(ir_w, ir_h, telemetry, layers, grid, depth_separation, layer_meth
         x0, y0, x1, y1 = lay.bbox
         gx0, gy0 = round(x0 * 12 / ir_w), round(y0 * 12 / ir_h)
         gx1, gy1 = round(x1 * 12 / ir_w), round(y1 * 12 / ir_h)
-        lines.append(f"{_short[lay.name]} cover {lay.coverage_pct:.1f}% bbox12 ({gx0},{gy0})-({gx1},{gy1}) "
-                     f"Lab {m[0]:.2f},{m[1]:+.2f},{m[2]:+.2f} noise_x1000 {round(lay.noise_sigma * 1000)} depth {d}")
-    br, bc = grid.find_brightest_cell()
-    di = int(np.argmin(grid.cells[..., 0])); dr, dc = divmod(di, grid.cols)
-    dsep = f"{depth_separation:.3f}" if depth_separation is not None else "-"
-    lines.append(f"Brightest {cell_ref(br, bc)} token {grid.token(br, bc)} | Darkest {cell_ref(dr, dc)} token {grid.token(dr, dc)} | depth separation {dsep}")
-    lines.append("Grid 12x12 cols A-L rows 1-12, cell LLABF: LL 00-99 lightness, A red-green 0-9 (5 neutral), B yellow-blue 0-9 (5 neutral), F texture 0-9")
+        lines.append(f"{_short[lay.name]} cov {lay.coverage_pct:.1f}% bb ({gx0},{gy0})-({gx1},{gy1}) "
+                     f"Lab {m[0]:.2f},{m[1]:+.2f},{m[2]:+.2f} n {round(lay.noise_sigma * 1000)} d {d}")
     return "\n".join(lines)
+
+
+def compact_photo_ir_text(text: str) -> str:
+    """Apply the run_05c V7 compaction to a LEGACY (pre-V7) Photo-IR v2 text
+    (header label trims, extremes/legend lines dropped, layer labels
+    shortened, grid rows unprefixed+unspaced). Idempotent on V7 text.
+    Used at SFT export so pre-V7 shard records regenerate identically."""
+    import re as _re
+    out = []
+    for line in str(text or "").splitlines():
+        if "cell LLABF: LL 00-99 lightness" in line or line.startswith(("Brightest ", "Bright ")):
+            # drop legend line; drop extremes line (old "Brightest ..." only —
+            # V7 text has no extremes line, so this is a no-op there)
+            if "cell LLABF" in line or line.startswith("Brightest "):
+                continue
+        line = line.replace("Zones % (rounded) ", "Zones ")
+        line = line.replace("Clip shadow ", "Clip sh ").replace("% highlight ", "% hi ")
+        line = line.replace(" (Zone X band starts L=0.91, not clipped)", "")
+        line = line.replace("Oklab mean L", "Mean L").replace(" (a=tint, b=warmth)", "")
+        line = line.replace(" (Lab on skin layer line)", "")
+        line = line.replace("Key directional azimuth ", "Key az ").replace(" elevation ", " el ").replace(" confidence ", " cf ")
+        line = line.replace("Key diffuse/ambiguous confidence ", "Key diffuse cf ")
+        line = line.replace(" cover ", " cov ").replace(" bbox12 ", " bb ").replace(" noise_x1000 ", " n ").replace(" depth ", " d ")
+        m = _re.match(r"r\d+\s+(.*)", line)
+        if m:
+            line = m.group(1).replace(" ", "")
+        out.append(line)
+    return "\n".join(out)
 
 
 def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM, format: str = "v2",
@@ -165,7 +189,9 @@ def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM,
     for r in range(grid.rows):
         lines.append(f"r{r+1:<2} " + " ".join(grid.token(r, c) for c in range(grid.cols)))
     if format == "v2":
-        grid_lines = [f"r{r+1} " + " ".join(grid.token(r, c) for c in range(grid.cols))
+        # V7 compact rows: no r-prefix, no spaces (60 chars/row; row order
+        # top-to-bottom and cols A-L are defined in the read guide).
+        grid_lines = ["".join(grid.token(r, c) for c in range(grid.cols))
                       for r in range(grid.rows)]
         text = _v2_header(w0, h0, telemetry, layers, grid, analysis.depth_separation, analysis.method) \
             + "\n" + "\n".join(grid_lines)
@@ -205,4 +231,4 @@ def encode_image_ir(path_or_array, format: str = "v2") -> PhotoIR:
 
 
 __all__ = ["PhotoIR", "compile_photo_ir", "compile_photo_ir_batch", "encode_images_batch",
-           "encode_image", "encode_image_ir"]
+           "encode_image", "encode_image_ir", "compact_photo_ir_text"]

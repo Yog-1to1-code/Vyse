@@ -83,6 +83,8 @@ def parse_token_grid(text: str) -> np.ndarray:
         toks = line.split()
         if toks and toks[0][0] == "r" and toks[0][1:2].isdigit():  # optional rN row label
             toks = toks[1:]
+        if len(toks) == 1 and len(toks[0]) % 5 == 0 and toks[0].isdigit():
+            toks = [toks[0][i:i + 5] for i in range(0, len(toks[0]), 5)]  # compact V7 row
         if toks:
             rows.append([parse_token(t) for t in toks])
     return np.array(rows, dtype=np.int32)

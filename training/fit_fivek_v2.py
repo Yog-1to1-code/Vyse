@@ -1257,8 +1257,11 @@ def _load_shards(out):
 def export_sft(out) -> dict:
     """Post-pass: kept shard records -> dataset_train.jsonl / dataset_val.jsonl
     in SFT chat format (build_dataset.to_chat_record; every plan validated
-    against vyse_mind/schema.py — invalid records are skipped and counted)."""
+    against vyse_mind/schema.py — invalid records are skipped and counted).
+    Uses the fitter's stored grounded vision/critique traces (not templates)
+    and V7-compact Photo-IR text (idempotent on already-compact records)."""
     from training.build_dataset import READ_GUIDE, to_chat_record
+    from vyse_eye.compiler import compact_photo_ir_text
     guide = READ_GUIDE.read_text()
     counts = {"train": 0, "val": 0, "skipped_invalid": 0}
     writers = {s: open(os.path.join(out, f"dataset_{s}.jsonl"), "w") for s in ("train", "val")}
@@ -1268,9 +1271,13 @@ def export_sft(out) -> dict:
                 continue
             split = "val" if rec.get("split") == "test" else "train"
             chat_rec = {"image": str(rec.get("id")), "intent": "[AUTO]",
-                        "edit_ops": rec["ops"], "photo_ir": rec.get("photo_ir", "")}
+                        "edit_ops": rec["ops"],
+                        "photo_ir": compact_photo_ir_text(rec.get("photo_ir", ""))}
+            traces = {}
+            if rec.get("vision") and rec.get("critique"):
+                traces[str(rec.get("id"))] = {"vision": rec["vision"], "critique": rec["critique"]}
             try:
-                chat = to_chat_record(chat_rec, {}, guide)
+                chat = to_chat_record(chat_rec, traces, guide)
             except Exception:
                 counts["skipped_invalid"] += 1
                 continue
@@ -1279,6 +1286,89 @@ def export_sft(out) -> dict:
         for fh in writers.values():
             fh.close()
     return counts
+
+
+def gate_stats(out) -> dict:
+    """Pilot/full-run gate metrics from shard records: keep rate, explained
+    p50, mean fitted ev. Fitter-bias verdict needs previews (ev_attribution)."""
+    recs = [r for r in _load_shards(out) if "fit" in r]
+    if not recs:
+        return dict(n=0, keep_rate=0.0, explained_p50=0.0, mean_ev=0.0, n_ev=0)
+    expl = np.array([r["fit"]["explained"] for r in recs], dtype=np.float64)
+    keep = np.array([bool(r.get("keep")) for r in recs])
+    evs = [float(o.get("ev", 0.0)) for r in recs for o in r.get("ops", []) if o["op"] == "exposure"]
+    return dict(n=len(recs), keep_rate=float(keep.mean()),
+                explained_p50=float(np.percentile(expl, 50)),
+                mean_ev=float(sum(evs) / len(evs)) if evs else 0.0, n_ev=len(evs))
+
+
+def ev_attribution(out):
+    """EV-bias attribution from previews in `out` (previews_*.tar and/or loose
+    previews/*.jpg) vs fitted ev in shards. Returns dict or None if no pairs.
+    raw_ev = log2(median_lum(target)/median_lum(input)) on linearized JPEGs."""
+    import tarfile as _tf
+    from PIL import Image
+    fitted = {}
+    for r in _load_shards(out):
+        if "fit" not in r:
+            continue
+        ev = 0.0
+        for o in r.get("ops", []):
+            if o["op"] == "exposure":
+                ev = float(o.get("ev", 0.0))
+        fitted[_safe_id(r["id"])] = ev
+    members = {}
+    for tp in sorted(glob.glob(os.path.join(out, "previews_*.tar"))):
+        with _tf.open(tp) as tf:
+            for m in tf.getmembers():
+                if m.isfile():
+                    members[m.name] = tf.extractfile(m).read()
+    pv_dir = os.path.join(out, "previews")
+    if os.path.isdir(pv_dir):
+        for p in glob.glob(os.path.join(pv_dir, "*.jpg")):
+            members.setdefault(os.path.basename(p), open(p, "rb").read())
+    from vyse_eye.oklab import srgb_to_linear
+    def _med_lum(raw):
+        with Image.open(io.BytesIO(raw)) as im:
+            arr = np.asarray(im.convert("RGB")).astype(np.float32) / 255.0
+        lin = srgb_to_linear(arr)
+        return float(np.median(lin @ np.array([0.2126, 0.7152, 0.0722], np.float32)))
+    raws, fits = [], []
+    for name, data_in in members.items():
+        if not name.endswith("_in.jpg"):
+            continue
+        stem = name[:-7]
+        if stem + "_tgt.jpg" not in members or stem not in fitted:
+            continue
+        mi, mt = _med_lum(data_in), _med_lum(members[stem + "_tgt.jpg"])
+        if mi <= 1e-6 or mt <= 1e-6:
+            continue
+        raws.append(math.log2(mt / mi))
+        fits.append(fitted[stem])
+    if not raws:
+        return None
+    raws, fits = np.array(raws), np.array(fits)
+    diff = fits - raws
+    return dict(n=int(len(raws)), mean_raw=float(raws.mean()), mean_fitted=float(fits.mean()),
+                mean_diff=float(diff.mean()), median_absdiff=float(np.median(np.abs(diff))))
+
+
+def print_gate(out):
+    """Gate verdict: keep>=50%, explained p50>=0.50, and (when previews are
+    present) fitter EV bias |mean(fitted-raw)|<0.15 — raw mean ev itself is
+    expert behavior (measured +0.53 on FiveK-C), NOT a fitter-bias signal."""
+    g = gate_stats(out)
+    print(f"GATE n={g['n']} keep={g['keep_rate']:.1%} explained_p50={g['explained_p50']:.3f} "
+          f"mean_ev={g['mean_ev']:+.3f} (n_ev={g['n_ev']})")
+    ok = g["keep_rate"] >= 0.50 and g["explained_p50"] >= 0.50
+    print(f"GATE {'PASS' if ok else 'FAIL'}: keep/explained")
+    att = ev_attribution(out)
+    if att:
+        bias_ok = abs(att["mean_diff"]) < 0.15
+        print(f"GATE EV n={att['n']} mean_raw={att['mean_raw']:+.3f} mean_fitted={att['mean_fitted']:+.3f} "
+              f"mean_diff={att['mean_diff']:+.3f} median|diff|={att['median_absdiff']:.3f} "
+              f"-> bias {'PASS (<0.15)' if bias_ok else 'FAIL'}")
+    return g, att
 
 
 def print_summary(out):
@@ -1896,6 +1986,7 @@ def run_shard_driver(a, descs, staging_dir):
             _discard(p)
         dl_ex.shutdown(wait=True, cancel_futures=True)
     print_summary(final_out)
+    print_gate(final_out)
     if getattr(a, "export_sft", True):
         counts = export_sft(final_out)
         print(f"SFT export: {counts} -> {final_out}/dataset_train.jsonl + dataset_val.jsonl")

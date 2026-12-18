@@ -252,7 +252,7 @@ class EditPlan(BaseModel):
         return self
 
     def to_xml(self) -> str:
-        ops = json.dumps(quantize_ops(self.edit_ops), indent=2)
+        ops = json.dumps(quantize_ops(self.edit_ops), separators=(",", ":"))
         return f"<vision>\n{self.vision.strip()}\n</vision>\n<critique>\n{self.critique.strip()}\n</critique>\n<edit_ops>\n{ops}\n</edit_ops>"
 
 

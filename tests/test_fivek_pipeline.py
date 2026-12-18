@@ -378,6 +378,68 @@ def test_decode_levels_length_prefixed():
     assert levels == [1, 1, 0, 1] and off == 4 + len(payload)
 
 
+# ---------------------------------------------------------------- V7 compaction + gate (run_05c)
+def test_compact_photo_ir_text_transforms_and_idempotent():
+    from vyse_eye.compiler import compact_photo_ir_text
+    legacy = "\n".join([
+        "Photo-IR v2 288x192 layers=heuristic",
+        "Zones % (rounded) 0:1 I:2 II:3",
+        "Clip shadow 1.2% highlight 0.3% (Zone X band starts L=0.91, not clipped)",
+        "Oklab mean L0.500 a+0.010 b-0.020 ~5500K (a=tint, b=warmth)",
+        "RegionWB skin 4500K | body - | sky 6500K | bg -",
+        "Skin 3.0% (Lab on skin layer line)",
+        "Key directional azimuth 90 elevation 40 confidence 0.80",
+        "skin cov_placeholder",
+        "subject_body cover 12.3% bbox12 (3,4)-(8,9) Lab 0.50,+0.01,-0.02 noise_x1000 12 depth 0.42",
+        "Brightest B2 token 99123 | Darkest A1 token 00105 | depth separation 0.300",
+        "Grid 12x12 cols A-L rows 1-12, cell LLABF: LL 00-99 lightness, A red-green 0-9 (5 neutral), B yellow-blue 0-9 (5 neutral), F texture 0-9",
+        "r1 " + " ".join(["50123"] * 12),
+        "r2 " + " ".join(["99123"] * 12),
+    ])
+    out = compact_photo_ir_text(legacy)
+    lines = out.splitlines()
+    assert lines[1].startswith("Zones 0:1")
+    assert "Clip sh 1.2% hi 0.3%" in out and "Zone X band starts" not in out
+    assert "Mean L0.500" in out and "(a=tint" not in out
+    assert "Key az 90 el 40 cf 0.80" in out
+    assert "cov 12.3% bb (3,4)-(8,9)" in out and "noise_x1000" not in out and "depth 0.42" not in out and " d 0.42" in out
+    assert "Brightest" not in out and "cell LLABF: LL 00-99" not in out
+    grid = lines[-2:]
+    assert grid[0] == "50123" * 12 and " " not in grid[0]
+    assert compact_photo_ir_text(out) == out  # idempotent on V7 text
+
+
+def test_gate_stats_synthetic(tmp_path):
+    recs = [
+        {"idx": 0, "id": "a", "keep": True, "fit": {"explained": 0.9},
+         "ops": [{"op": "exposure", "ev": 0.5}]},
+        {"idx": 1, "id": "b", "keep": False, "fit": {"explained": 0.3},
+         "ops": [{"op": "exposure", "ev": -0.1}]},
+        {"idx": 2, "id": "c", "keep": True, "fit": {"explained": 0.6}, "ops": []},
+    ]
+    (tmp_path / "fivek_shard_000.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+    g = fit.gate_stats(str(tmp_path))
+    assert g["n"] == 3 and abs(g["keep_rate"] - 2 / 3) < 1e-9
+    assert abs(g["explained_p50"] - 0.6) < 1e-9
+    assert abs(g["mean_ev"] - 0.2) < 1e-9 and g["n_ev"] == 2
+    assert fit.ev_attribution(str(tmp_path)) is None
+
+
+def test_export_uses_stored_traces_and_compact_ir(tmp_path):
+    legacy_ir = "Photo-IR v2 288x192 layers=heuristic\nZones % (rounded) 0:1\n" + "r1 " + " ".join(["50123"] * 12)
+    rec = {"idx": 0, "id": "img1", "split": "train", "keep": True,
+           "ops": [{"op": "exposure", "ev": 0.3}], "photo_ir": legacy_ir,
+           "vision": "Stored vision sentence.", "critique": "Stored critique.",
+           "fit": {"explained": 0.9}}
+    (tmp_path / "fivek_shard_000.jsonl").write_text(json.dumps(rec) + "\n")
+    counts = fit.export_sft(str(tmp_path))
+    assert counts["train"] == 1
+    row = json.loads((tmp_path / "dataset_train.jsonl").read_text().splitlines()[0])
+    assert "Stored vision sentence." in row["messages"][2]["content"]
+    assert "Stored critique." in row["messages"][2]["content"]
+    assert "Zones % (rounded)" not in row["messages"][1]["content"]
+
+
 # ---------------------------------------------------------------- notebook launch env
 def test_notebook_enforces_tmp_and_arena():
     txt = (ROOT / "notebooks" / "01_vyse_prepare_data.ipynb").read_text()

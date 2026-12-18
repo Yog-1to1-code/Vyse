@@ -28,7 +28,7 @@ def _template_trace(rec: dict) -> tuple[str, str]:
     ops = rec.get("edit_ops") or []
     kinds = ", ".join(sorted({o["op"] for o in ops})) or "no-op"
     vision = f"Execute the expert edit plan ({kinds}) faithfully: protect highlights, keep skin natural, preserve the photographer's intent."
-    critique = f"Expert reference edit uses: {json.dumps(ops)}"
+    critique = f"Expert reference edit uses: {json.dumps(ops, separators=(',', ':'))}"
     return vision, critique
 
 
