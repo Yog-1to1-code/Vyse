@@ -605,13 +605,10 @@ def parquet_row_count(path):
 
 
 def iter_parquet_rows(path, in_col, tgt_col, batch_size=1):
-    """Yield (key, in_bytes, tgt_bytes) per row of ONE parquet file via a
-    streaming dataset scanner (batch_size=1, use_threads=False, only the
-    needed columns). NOT ParquetFile.iter_batches: FiveK shards are a single
-    80-row row group, and iter_batches materializes the whole row group's
-    column chunks (measured Arrow pool peak 6.35GB at batch_size=1!) while
-    the scanner streams row-by-row at ~0MB pool. Row refs are dropped and
-    the pool released after every batch."""
+    """FALLBACK row iterator via dataset scanner (batch_size=1). NOTE: both
+    scanner and iter_batches materialize the whole single-row-group column
+    chunks in Arrow (measured pool peak 6.35GB) — the production path is the
+    bounded page reader below; this remains for unsupported layouts only."""
     import pyarrow as pa
     import pyarrow.dataset as ds
     dataset = ds.dataset(str(path), format="parquet")
@@ -628,6 +625,369 @@ def iter_parquet_rows(path, in_col, tgt_col, batch_size=1):
             pa.default_memory_pool().release_unused()
         except Exception:
             pass
+
+
+# ----------------------------------------------------------------------------- bounded parquet page reader
+class _UnsupportedLayout(RuntimeError):
+    """Parquet layout the bounded page reader cannot stream (caller falls
+    back to the scanner reader, accepting its row-group memory peak)."""
+
+
+class _CompactReader:
+    """Minimal Thrift compact-protocol reader over a buffered binary file,
+    just enough for parquet PageHeader structs (generic skip for others)."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def _byte(self):
+        b = self.f.read(1)
+        if not b:
+            raise EOFError("parquet page header truncated")
+        return b[0]
+
+    def _bytes(self, n):
+        chunks = []
+        while n > 0:
+            chunk = self.f.read(n)
+            if not chunk:
+                raise EOFError("parquet page header truncated")
+            chunks.append(chunk)
+            n -= len(chunk)
+        return b"".join(chunks)
+
+    def _uvarint(self):
+        result, shift = 0, 0
+        while True:
+            b = self._byte()
+            result |= (b & 0x7F) << shift
+            if not b & 0x80:
+                return result
+            shift += 7
+
+    def _zigzag(self):
+        n = self._uvarint()
+        return (n >> 1) ^ -(n & 1)
+
+    def value(self, ctype):
+        if ctype == 1:
+            return True
+        if ctype == 2:
+            return False
+        if ctype == 3:
+            b = self._byte()
+            return b - 256 if b > 127 else b
+        if ctype in (4, 5, 6):
+            return self._zigzag()
+        if ctype == 7:
+            return self._bytes(8)
+        if ctype == 8:
+            return self._bytes(self._uvarint())
+        if ctype in (9, 10):
+            hb = self._byte()
+            size, etype = hb >> 4, hb & 0x0F
+            if size == 15:
+                size = self._uvarint()
+            return [self.value(etype) for _ in range(size)]
+        if ctype == 11:
+            size = self._uvarint()
+            if not size:
+                return {}
+            kb = self._byte()
+            kt, vt = kb >> 4, kb & 0x0F
+            return {self.value(kt): self.value(vt) for _ in range(size)}
+        if ctype == 12:
+            return self.struct()
+        raise _UnsupportedLayout(f"thrift compact type {ctype}")
+
+    def struct(self):
+        out, last = {}, 0
+        while True:
+            b = self._byte()
+            if b == 0:
+                return out
+            delta, ctype = b >> 4, b & 0x0F
+            fid = self._zigzag() if delta == 0 else last + delta
+            last = fid
+            out[fid] = self.value(ctype)
+
+
+def _read_page_header(f):
+    return _CompactReader(f).struct()
+
+
+def _rle_decode(data, bit_width, count, start=0):
+    """RLE/bit-packed hybrid decode (parquet levels + dict indices).
+    Returns (values[:count], next_offset)."""
+    out, i = [], start
+    mask = (1 << bit_width) - 1 if bit_width else 0
+    while len(out) < count:
+        # uvarint header
+        header, shift = 0, 0
+        while True:
+            byte = data[i]
+            i += 1
+            header |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                break
+            shift += 7
+        if header & 1 == 0:                       # RLE run
+            run = header >> 1
+            nbytes = (bit_width + 7) // 8
+            val = int.from_bytes(data[i:i + nbytes], "little") if nbytes else 0
+            i += nbytes
+            out.extend([val] * run)
+        else:                                     # bit-packed groups of 8
+            total = (header >> 1) * 8
+            acc, accbits = 0, 0
+            for _ in range(total):
+                while accbits < bit_width:
+                    acc |= data[i] << accbits
+                    i += 1
+                    accbits += 8
+                out.append(acc & mask)
+                acc >>= bit_width
+                accbits -= bit_width
+    return out[:count], i
+
+
+def _decode_levels(body, max_def, count):
+    """Definition levels from a DATA_PAGE v1 body. Returns (levels, offset)."""
+    if max_def == 0:
+        return [0] * count, 0
+    import struct as _st
+    ln = _st.unpack_from("<i", body, 0)[0]
+    levels, _ = _rle_decode(body, max_def.bit_length(), count, start=4)
+    return levels, 4 + ln
+
+
+def _decompress_page(data, codec):
+    if codec in ("UNCOMPRESSED", "", None):
+        return data
+    import pyarrow as pa
+    name = {"SNAPPY": "snappy", "GZIP": "gzip", "ZSTD": "zstd", "BROTLI": "brotli"}.get(codec)
+    if name is None:
+        raise _UnsupportedLayout(f"compression {codec}")
+    return pa.Codec(name).decompress(data)
+
+
+class _BoundedColumnValues:
+    """Stream one BYTE_ARRAY column's values page-by-page (bounded RAM).
+
+    Dictionary pages are decompressed ONCE (transient ~column-size buffer),
+    spilled to a /tmp file, then values are fetched per-row with pread —
+    the worker never holds the decompressed column. Data pages (indices or
+    PLAIN) are parsed per page. Unsupported layouts (DATA_PAGE_V2, exotic
+    codecs/encodings, nested/repeated fields) raise _UnsupportedLayout so
+    the caller can fall back to the scanner reader."""
+
+    def __init__(self, path, field_path):
+        self.path, self.field = str(path), field_path
+        self._pf = None
+        self._groups = []          # per-row-group state dicts
+        self._gi = 0
+        self._started = False
+
+    # -- setup ---------------------------------------------------------------
+    def _resolve_max_def(self, field):
+        parts = field.split(".")
+        f = self._pf.schema_arrow.get_field(parts[0])
+        for part in parts[1:]:
+            import pyarrow as pa
+            if not pa.types.is_struct(f.type):
+                raise _UnsupportedLayout(f"field path {field} through non-struct")
+            f = f.type.get_field(part)
+        import pyarrow as pa
+        if pa.types.is_list(f.type):
+            raise _UnsupportedLayout(f"repeated field {field}")
+        return 1 if f.nullable else 0
+
+    def open(self):
+        import pyarrow.parquet as pq
+        self._pf = pq.ParquetFile(self.path, memory_map=False)
+        md = self._pf.metadata
+        max_def = self._resolve_max_def(self.field)
+        for gi in range(md.num_row_groups):
+            rg = md.row_group(gi)
+            meta = None
+            for ci in range(rg.num_columns):
+                if rg.column(ci).path_in_schema == self.field:
+                    meta = rg.column(ci)
+                    break
+            if meta is None:
+                raise _UnsupportedLayout(f"column {self.field} not in row group {gi}")
+            start = meta.dictionary_page_offset
+            if start is None:
+                start = meta.data_page_offset
+            self._groups.append(dict(meta=meta, max_def=max_def, start=start,
+                                     f=None, dict_fd=None, dict_path=None,
+                                     dict_offsets=None, remaining=0,
+                                     page_idx=None, page_pos=0,
+                                     plain_body=None, plain_pos=0))
+        if not self._groups:
+            raise _UnsupportedLayout("no row groups")
+        self._load_group(0)
+        self._started = True
+        return self
+
+    def _load_group(self, gi):
+        g = self._groups[gi]
+        meta = g["meta"]
+        g["f"] = open(self.path, "rb", buffering=1024 * 64)
+        g["f"].seek(g["start"])
+        g["remaining"] = meta.num_values
+        g["page_idx"] = None
+        g["page_pos"] = 0
+        self._advance_page(g)   # loads dict page(s) + first data page (probe)
+
+    def _read_page(self, g):
+        f = g["f"]
+        try:
+            hdr = _read_page_header(f)
+            comp_size = hdr[3]
+            raw = b""
+            while len(raw) < comp_size:
+                chunk = f.read(comp_size - len(raw))
+                if not chunk:
+                    raise _UnsupportedLayout("truncated page")
+                raw += chunk
+        except _UnsupportedLayout:
+            raise
+        except Exception as exc:
+            raise _UnsupportedLayout(f"page header parse: {exc}") from exc
+        body = _decompress_page(raw, g["meta"].compression)
+        del raw
+        return hdr, body
+
+    def _load_dict(self, g, body, num_values):
+        import struct as _st
+        import tempfile
+        offsets, pos = [], 0
+        for _ in range(num_values):
+            ln = _st.unpack_from("<i", body, pos)[0]
+            offsets.append((pos + 4, ln))
+            pos += 4 + ln
+        fd, tmp = tempfile.mkstemp(prefix="vyse_dict_", dir="/tmp")
+        os.write(fd, body)
+        g["dict_fd"], g["dict_path"], g["dict_offsets"] = fd, tmp, offsets
+        del body
+
+    def _advance_page(self, g):
+        g["page_idx"], g["page_pos"], g["plain_body"] = None, 0, None
+        while g["remaining"] > 0:
+            hdr, body = self._read_page(g)
+            ptype = hdr.get(1)
+            if ptype == 2:                      # DICTIONARY_PAGE
+                dh = hdr.get(7) or {}
+                self._load_dict(g, body, dh.get(1, 0))
+                continue
+            if ptype != 0:                      # only DATA_PAGE v1 supported
+                raise _UnsupportedLayout(f"page type {ptype}")
+            dh = hdr.get(5) or {}
+            nvals, encoding = dh.get(1, 0), dh.get(2, 0)
+            levels, off = _decode_levels(body, g["max_def"], nvals)
+            defined = [i for i, lv in enumerate(levels) if lv >= g["max_def"]] if g["max_def"] else list(range(nvals))
+            if encoding in (2, 8):              # PLAIN_DICTIONARY / RLE_DICTIONARY
+                if g["dict_offsets"] is None:
+                    raise _UnsupportedLayout("dict-encoded page before dict page")
+                bw = body[off]
+                idxs, _ = _rle_decode(body, bw, len(defined), start=off + 1)
+                full = [None] * nvals
+                for pos_i, di in zip(defined, idxs):
+                    full[pos_i] = di
+                g["page_idx"], g["page_pos"] = full, 0
+            elif encoding == 0:                 # PLAIN
+                g["plain_body"], g["plain_pos"] = body, off
+                g["page_idx"] = levels          # reuse slot: def levels per row
+                g["page_pos"] = 0
+                return
+            else:
+                raise _UnsupportedLayout(f"data page encoding {encoding}")
+            del body
+            return
+
+    # -- iteration -----------------------------------------------------------
+    def __iter__(self):
+        if not self._started:
+            self.open()
+        return self
+
+    def __next__(self):
+        while True:
+            if self._gi >= len(self._groups):
+                raise StopIteration
+            g = self._groups[self._gi]
+            if g["remaining"] <= 0:
+                self._close_group(g)
+                self._gi += 1
+                if self._gi < len(self._groups):
+                    self._load_group(self._gi)
+                continue
+            if g["page_idx"] is None or g["page_pos"] >= len(g["page_idx"]):
+                self._advance_page(g)
+                if g["page_idx"] is None:
+                    continue
+            pos = g["page_pos"]
+            g["page_pos"] += 1
+            g["remaining"] -= 1
+            if g["max_def"] and g["page_idx"][pos] is None and g["dict_offsets"] is not None:
+                return None                     # null (dict-encoded page)
+            if g["dict_offsets"] is not None and g["plain_body"] is None:
+                di = g["page_idx"][pos]
+                if di is None:
+                    return None
+                off, ln = g["dict_offsets"][di]
+                return os.pread(g["dict_fd"], ln, off)
+            # PLAIN page: parse value at cursor (defined rows only)
+            if g["max_def"] and pos < len(g["page_idx"]) and g["page_idx"][pos] < g["max_def"]:
+                return None
+            import struct as _st
+            ln = _st.unpack_from("<i", g["plain_body"], g["plain_pos"])[0]
+            start = g["plain_pos"] + 4
+            val = g["plain_body"][start:start + ln]
+            g["plain_pos"] = start + ln
+            if g["plain_pos"] >= len(g["plain_body"]):
+                g["page_idx"] = None            # page exhausted
+            return val
+
+    def _close_group(self, g):
+        try:
+            if g["dict_fd"] is not None:
+                os.close(g["dict_fd"])
+            if g["dict_path"]:
+                os.remove(g["dict_path"])
+        except OSError:
+            pass
+        if g["f"] is not None:
+            g["f"].close()
+        g.update(dict_fd=None, dict_path=None, dict_offsets=None, plain_body=None, f=None)
+
+    def close(self):
+        for g in self._groups:
+            self._close_group(g)
+        self._groups, self._gi, self._started = [], 0, False
+
+    def __enter__(self):
+        return self.open()
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def _resolve_bytes_field(path, col):
+    """'original' -> 'original.bytes' when the schema nests bytes under it."""
+    import pyarrow.parquet as pq
+    md = pq.ParquetFile(str(path), memory_map=False).metadata
+    names = []
+    if md.num_row_groups:
+        rg = md.row_group(0)
+        names = [rg.column(i).path_in_schema for i in range(rg.num_columns)]
+    if f"{col}.bytes" in names:
+        return f"{col}.bytes"
+    if col in names:
+        return col
+    raise _UnsupportedLayout(f"column {col!r} (or {col}.bytes) not found in {names}")
 
 
 def parquet_file_stream(path, a, global_start=0, start_idx_global=0):
@@ -1126,8 +1486,10 @@ def download_shard_descriptor(desc, dest_dir):
     return _download_isolated_hub(desc, dest_dir, dest)
 
 
-def process_parquet_file(path, shard_pos, a, done, staging_dir, preview_dir, row_start):
-    """Fit ONE parquet file into the staging dir (local disk), checkpointing
+def _process_parquet_file_scanner(path, shard_pos, a, done, staging_dir, preview_dir, row_start):
+    """Scanner fallback for process_parquet_file (row-group materialization
+    accepted; used only when the bounded page reader hits an unsupported
+    layout). Fit ONE parquet file into the staging dir (local disk), checkpointing
     the staged shard_<pos> JSONL after every batch so a worker death on the
     same VM resumes mid-shard without refitting. Returns dict(rows, complete,
     shortcut, idxs, staged_path). complete=False only when --limit cuts the
@@ -1188,6 +1550,111 @@ def process_parquet_file(path, shard_pos, a, done, staging_dir, preview_dir, row
     return dict(rows=n_rows, complete=complete, shortcut=False,
                 idxs={r["idx"] for r in staged_recs if isinstance(r.get("idx"), int)},
                 staged_path=staged_path)
+
+
+def _process_two_pass(path, shard_pos, a, done, staging_dir, preview_dir, row_start,
+                      in_stream, tgt_stream, n_rows, staged_recs, skip):
+    """Bounded-memory two-pass fit of ONE parquet file: pass 1 streams the
+    input column (page reader) and stores 288x192 buckets (~53MB/shard);
+    pass 2 streams the target column, aligning/decoding per row. Peak RAM is
+    one decompressed dictionary page at a time (~1.1GB transient, spilled to
+    /tmp and freed) + buckets — never the decompressed shard (6.4GB Arrow)."""
+    buckets, pending_dropped, sink = {0: [], 1: []}, [], []
+    t0 = time.time()
+    input_buckets = [None] * n_rows
+
+    def prep_in(item):
+        j, v = item
+        idx = row_start + j
+        if idx in skip or (a.limit and idx >= a.limit) or v is None:
+            return idx, None
+        return idx, to_bucket(decode_srgb(v))
+
+    for idx, bucket in prefetch(enumerate(in_stream), prep_in):
+        if bucket is not None:
+            input_buckets[idx - row_start] = bucket
+
+    def flush_bucket(b):
+        if not b:
+            return
+        staged_recs.extend(flush(list(b), a, shard_pos, preview_dir=preview_dir, preview_sink=sink))
+        staged_recs.extend(pending_dropped); pending_dropped.clear()
+        b.clear()
+        write_named_shard(os.path.join(staging_dir, fivek_shard_name(shard_pos)), staged_recs)
+        print(f"parquet {shard_pos}: staged {len(staged_recs)} records "
+              f"({(time.time() - t0) / max(len(staged_recs), 1):.2f}s/photo this shard)", flush=True)
+
+    def prep_pair(item):
+        j, v = item
+        idx, key = row_start + j, str(row_start + j)
+        if idx in skip or (a.limit and idx >= a.limit) or v is None or input_buckets[j] is None:
+            return idx, key, None, None, 0.0
+        lt = decode_srgb(v)
+        lt, corr = align_pair(input_buckets[j], lt)
+        if corr < a.min_corr:
+            return idx, key, None, None, corr
+        return idx, key, input_buckets[j], to_bucket(lt), corr
+
+    hit_limit, last_idx = False, row_start - 1
+    for idx, key, bi_, bt_, corr in prefetch(enumerate(tgt_stream), prep_pair):
+        last_idx = idx
+        if a.limit and idx >= a.limit:
+            hit_limit = True
+            break
+        if bi_ is None:
+            if corr < a.min_corr:
+                pending_dropped.append(dict(idx=idx, id=key, dropped="misaligned", align_corr=round(corr, 3)))
+            continue
+        b = buckets[int(bi_.shape[0] > bi_.shape[1])]
+        b.append((idx, key, bi_, bt_, corr))
+        if len(b) >= a.batch:
+            flush_bucket(b)
+    for b in buckets.values():
+        flush_bucket(b)
+    if pending_dropped:
+        staged_recs.extend(pending_dropped); pending_dropped.clear()
+    staged_path = os.path.join(staging_dir, fivek_shard_name(shard_pos))
+    if staged_recs:
+        write_named_shard(staged_path, staged_recs)
+    complete = not hit_limit and last_idx >= row_start + n_rows - 1
+    return dict(rows=n_rows, complete=complete, shortcut=False,
+                idxs={r["idx"] for r in staged_recs if isinstance(r.get("idx"), int)},
+                staged_path=staged_path)
+
+
+def process_parquet_file(path, shard_pos, a, done, staging_dir, preview_dir, row_start):
+    """Fit ONE parquet file (bounded page reader preferred, scanner fallback).
+
+    The bounded reader is probed by opening both image-column streams
+    (dictionary pages spilled to /tmp); any unsupported layout falls back
+    to _process_parquet_file_scanner, which resumes correctly from the
+    staged checkpoint either way."""
+    n_rows = parquet_row_count(path)
+    staged_path = os.path.join(staging_dir, fivek_shard_name(shard_pos))
+    staged_recs = load_shard_records(staged_path)
+    staged_idxs = {r["idx"] for r in staged_recs if isinstance(r.get("idx"), int)}
+    skip = set(done) | staged_idxs
+    if n_rows and all(i in skip for i in range(row_start, row_start + n_rows)):
+        return dict(rows=n_rows, complete=True, shortcut=True,
+                    idxs=set(range(row_start, row_start + n_rows)), staged_path=staged_path)
+    streams = []
+    try:
+        s_in = _BoundedColumnValues(path, _resolve_bytes_field(path, a.in_col)).open()
+        streams.append(s_in)
+        s_tgt = _BoundedColumnValues(path, _resolve_bytes_field(path, a.tgt_col)).open()
+        streams.append(s_tgt)
+    except _UnsupportedLayout:
+        for s in streams:
+            s.close()
+        return _process_parquet_file_scanner(path, shard_pos, a, done, staging_dir, preview_dir, row_start)
+    try:
+        return _process_two_pass(path, shard_pos, a, done, staging_dir, preview_dir,
+                                 row_start, s_in, s_tgt, n_rows, staged_recs, skip)
+    except _UnsupportedLayout:
+        return _process_parquet_file_scanner(path, shard_pos, a, done, staging_dir, preview_dir, row_start)
+    finally:
+        for s in streams:
+            s.close()
 
 
 def _http_head_status(url, timeout=10):

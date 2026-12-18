@@ -343,6 +343,41 @@ def test_parquet_rows_use_streaming_scanner_not_iter_batches():
     assert "use_threads=False" in src
 
 
+# ---------------------------------------------------------------- bounded page reader primitives
+def test_compact_reader_page_header():
+    import io as _io
+    # hand-encoded PageHeader: {1:type=2, 2:uncomp=100, 3:comp=50,
+    #                           7:dict{1:num_values=3, 2:encoding=0}}
+    data = bytes([0x15, 0x04,              # f1 type5, zigzag(2)
+                  0x15, 0xC8, 0x01,        # f2 type5, zigzag(100)
+                  0x15, 0x64,              # f3 type5, zigzag(50)
+                  0x4C,                    # f7 struct (delta=4)
+                  0x15, 0x06,              #   f1 type5, zigzag(3)
+                  0x15, 0x00,              #   f2 type5, zigzag(0)
+                  0x00,                    #   STOP
+                  0x00])                   # STOP
+    hdr = fit._read_page_header(_io.BytesIO(data))
+    assert hdr == {1: 2, 2: 100, 3: 50, 7: {1: 3, 2: 0}}
+
+
+def test_rle_decode_runs_and_bitpacked():
+    # RLE run x3 of 1, then one bit-packed group [0,1,0,1,0,1,0,0]
+    data = bytes([0x06, 0x01, 0x03, 0x0A])
+    vals, _ = fit._rle_decode(data, 1, 5)
+    assert vals == [1, 1, 1, 0, 1]
+    # wider bit width (dict indices, bw=2): RLE run x2 of 3
+    vals2, _ = fit._rle_decode(bytes([0x04, 0x03]), 2, 2)
+    assert vals2 == [3, 3]
+
+
+def test_decode_levels_length_prefixed():
+    import struct as _st
+    payload = bytes([0x04, 0x01, 0x02, 0x00, 0x02, 0x01])   # runs: 1,1,0,1
+    body = _st.pack("<i", len(payload)) + payload
+    levels, off = fit._decode_levels(body, 1, 4)
+    assert levels == [1, 1, 0, 1] and off == 4 + len(payload)
+
+
 # ---------------------------------------------------------------- notebook launch env
 def test_notebook_enforces_tmp_and_arena():
     txt = (ROOT / "notebooks" / "01_vyse_prepare_data.ipynb").read_text()
