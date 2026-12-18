@@ -108,6 +108,24 @@ def training_kwargs(out_dir, epochs: float = 2.0, max_steps: int = 0,
     return kw
 
 
+def adapt_training_kwargs(kw: dict, param_names) -> dict:
+    """Rename/drop TrainingArguments keys across transformers versions
+    (verified on 5.24.1: greater_is_best -> greater_is_better; older:
+    eval_strategy -> evaluation_strategy). Unknown-to-this-version keys
+    among the renamed set are dropped; everything else passes through."""
+    kw = dict(kw)
+    renames = {"greater_is_best": "greater_is_better", "eval_strategy": "evaluation_strategy"}
+    for old, new in renames.items():
+        if old in kw:
+            if new in param_names:
+                kw[new] = kw.pop(old)
+            elif old not in param_names:
+                kw.pop(old)
+    if "prediction_loss_only" in kw and "prediction_loss_only" not in param_names:
+        kw.pop("prediction_loss_only")  # older transformers: eval logits risk noted, accept
+    return kw
+
+
 def chat_template_kwargs(tokenizer) -> dict:
     """Delegate to vyse_mind.inference (single source of truth, shared with
     runtime generation so train/inference rendering cannot diverge)."""
@@ -610,10 +628,13 @@ def train(args) -> None:
         eval_ds = SFTTokenDataset(eval_recs, tok, args.max_len)
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
 
-    targs = TrainingArguments(**training_kwargs(
+    import inspect as _inspect
+    _kw = adapt_training_kwargs(training_kwargs(
         args.out, epochs=args.epochs, max_steps=args.max_steps, precision=precision,
         save_steps=args.save_steps, save_total_limit=args.save_total_limit,
-        seed=args.seed, learning_rate=args.lr))
+        seed=args.seed, learning_rate=args.lr),
+        set(_inspect.signature(TrainingArguments.__init__).parameters))
+    targs = TrainingArguments(**_kw)
     callbacks = [c for c in [make_telemetry_callback(args.out)] if c is not None]
     import inspect
     if peft_cfg is not None and "peft_config" not in inspect.signature(Trainer.__init__).parameters:
