@@ -68,10 +68,29 @@ def reward_for_ops(ops, before_linear: np.ndarray, target_ops=None) -> float:
     return float(r_quality * (1.0 - rep.smudge) * (1.0 - p_band) * (1.0 - p_clip))
 
 
-def compute_rewards(completions, image_paths=None, before_linears=None, target_ops_list=None, **_kw) -> list[float]:
-    """TRL-compatible reward entry point. Resolves preview images per sample."""
+def _load_before_linear(image_path, preview_root=None):
+    """Preview (loose previews/<id>_in.jpg OR tarred previews_*.tar member)
+    -> linear float32 at PREVIEW px, or None. ``image_path`` may be an exact
+    file, a bare sample id/stem, or a stale loose-era path (basename wins,
+    searched in loose dirs + tar archives via training.preview_store)."""
     from vyse_eye.image_io import downscale_area, load_linear_float32
+    from training.preview_store import load_preview_linear
+    p = str(image_path)
+    from pathlib import Path as _P
+    if _P(p).exists():
+        return downscale_area(load_linear_float32(p), PREVIEW)
+    lin = load_preview_linear(preview_root, p, hint_path=p)
+    return downscale_area(lin, PREVIEW) if lin is not None else None
+
+
+def compute_rewards(completions, image_paths=None, before_linears=None, target_ops_list=None,
+                    preview_root=None, **_kw) -> list[float]:
+    """TRL-compatible reward entry point. Resolves preview images per sample
+    from loose preview dirs or previews_*.tar archives (preview_store);
+    ``preview_root``/env VYSE_PREVIEW_ROOT optionally pin the search root."""
+    import os
     from vyse_mind.schema import parse_mind_response
+    preview_root = preview_root or os.environ.get("VYSE_PREVIEW_ROOT")
     out = []
     for i, comp in enumerate(completions):
         try:
@@ -82,7 +101,10 @@ def compute_rewards(completions, image_paths=None, before_linears=None, target_o
         if before_linears is not None:
             before = before_linears[i]
         elif image_paths is not None and image_paths[i]:
-            before = downscale_area(load_linear_float32(str(image_paths[i])), PREVIEW)
+            before = _load_before_linear(image_paths[i], preview_root=preview_root)
+            if before is None:
+                out.append(-1.0)
+                continue
         else:
             out.append(-1.0)
             continue

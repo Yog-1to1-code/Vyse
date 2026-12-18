@@ -131,44 +131,82 @@ def _local_only() -> bool:
     return os.environ.get("VYSE_NO_DOWNLOAD", "") == "1" or os.environ.get("VYSE_LOCAL_FILES_ONLY", "") == "1"
 
 
+def _autocast_ctx(dev):
+    """fp16 autocast on CUDA only (CPU/MPS keep today's exact numerics)."""
+    import contextlib
+    import torch
+    if dev.type == "cuda":
+        return torch.amp.autocast("cuda", dtype=torch.float16)
+    return contextlib.nullcontext()
+
+
 def _neural_masks_and_depth(srgb: np.ndarray):
     """(person, sky, depth_rank_map|None) at srgb resolution, or None if unavailable."""
+    out = _neural_masks_and_depth_batch([srgb], batch_size=16)
+    return out[0] if out else None
+
+
+def _neural_masks_and_depth_batch(srgb_list, batch_size: int = 16):
+    """Batched neural masks+depth: SegFormer-B0 + Depth-Anything-V2-Small run
+    once per sub-batch (``batch_size`` images) under no_grad + fp16 autocast
+    on CUDA instead of one image per forward pass. Images are grouped by
+    shape so processor padding never mixes orientations. Models load once
+    (``_MODEL_CACHE``) and stay resident on the device.
+
+    Returns a list aligned with ``srgb_list`` of (person, sky, depth|None),
+    or [] when neural backends are unavailable (caller falls back)."""
     try:
         import torch
         import torch.nn.functional as F
     except Exception:
-        return None  # torch absent (lean Mac install): heuristic fallback upstream
+        return []  # torch absent (lean Mac install): heuristic fallback upstream
     from PIL import Image
 
     seg = _load_segformer()
     if seg is None:
-        return None
+        return []
     proc, model, idx = seg
-    pil = Image.fromarray((np.clip(srgb, 0, 1) * 255 + 0.5).astype(np.uint8))
-    h, w = srgb.shape[:2]
     dev = _device()
-    with torch.no_grad():
-        inputs = proc(images=pil, return_tensors="pt")
-        inputs = {k: v.to(dev) for k, v in inputs.items()}
-        logits = model(**inputs).logits
-        up = F.interpolate(logits, size=(h, w), mode="bilinear", align_corners=False)[0]
-        cls = up.argmax(0).cpu().numpy()
-    person = cls == idx.get("person", -1)
-    sky = cls == idx.get("sky", -2)
-    depth_rank = None
+    person_i, sky_i = idx.get("person", -1), idx.get("sky", -2)
+    results: list = [None] * len(srgb_list)
+    # group by shape (fitter buckets are uniform per orientation anyway)
+    groups: dict = {}
+    for i, s in enumerate(srgb_list):
+        groups.setdefault(tuple(s.shape[:2]), []).append(i)
     dep = _load_depth()
-    if dep is not None:
-        dproc, dmodel = dep
-        with torch.no_grad():
-            dinputs = dproc(images=pil, return_tensors="pt")
-            dinputs = {k: v.to(dev) for k, v in dinputs.items()}
-            disparity = dmodel(**dinputs).predicted_depth
-            dmap = F.interpolate(disparity.unsqueeze(1), size=(h, w), mode="bilinear",
-                                 align_corners=False)[0, 0].cpu().numpy().astype(np.float32)
-        lo, hi = np.percentile(dmap, 2), np.percentile(dmap, 98)
-        norm = np.clip((dmap - lo) / max(hi - lo, 1e-9), 0, 1).astype(np.float32)
-        depth_rank = (1.0 - norm).astype(np.float32)  # disparity -> far=1
-    return person, sky, depth_rank
+    for (h, w), members in groups.items():
+        for s0 in range(0, len(members), max(1, batch_size)):
+            chunk = members[s0:s0 + batch_size]
+            pils = [Image.fromarray((np.clip(srgb_list[i], 0, 1) * 255 + 0.5).astype(np.uint8))
+                    for i in chunk]
+            with torch.no_grad(), _autocast_ctx(dev):
+                inputs = proc(images=pils, return_tensors="pt")
+                inputs = {k: v.to(dev) for k, v in inputs.items()}
+                logits = model(**inputs).logits
+                up = F.interpolate(logits.float(), size=(h, w), mode="bilinear", align_corners=False)
+                cls = up.argmax(1).cpu().numpy()
+                depth_maps = None
+                if dep is not None:
+                    dproc, dmodel = dep
+                    dinputs = dproc(images=pils, return_tensors="pt")
+                    dinputs = {k: v.to(dev) for k, v in dinputs.items()}
+                    disparity = dmodel(**dinputs).predicted_depth
+                    depth_maps = F.interpolate(disparity.unsqueeze(1).float(), size=(h, w),
+                                               mode="bilinear", align_corners=False)[:, 0].cpu().numpy().astype(np.float32)
+            for j, i in enumerate(chunk):
+                depth_rank = None
+                if depth_maps is not None:
+                    dmap = depth_maps[j]
+                    lo, hi = np.percentile(dmap, 2), np.percentile(dmap, 98)
+                    norm = np.clip((dmap - lo) / max(hi - lo, 1e-9), 0, 1).astype(np.float32)
+                    depth_rank = (1.0 - norm).astype(np.float32)  # disparity -> far=1
+                results[i] = (cls[j] == person_i, cls[j] == sky_i, depth_rank)
+    return results
+
+
+def neural_masks_for_batch(srgb_list, batch_size: int = 16):
+    """Public batched entry point (see _neural_masks_and_depth_batch)."""
+    return _neural_masks_and_depth_batch(list(srgb_list), batch_size=batch_size)
 
 
 def fallback_masks(oklab: np.ndarray) -> dict:
@@ -205,12 +243,11 @@ def _mean_depth(depth_rank, mask):
     return float(depth_rank[np.asarray(mask, dtype=bool)].mean())
 
 
-def analyze_layers(srgb: np.ndarray, oklab: np.ndarray) -> LayerAnalysis:
-    """Full layer analysis at the given (analysis) resolution."""
+def _analyze_with_neural(srgb: np.ndarray, oklab: np.ndarray, neural) -> LayerAnalysis:
+    """analyze_layers body with neural masks supplied (batched or single)."""
     colour_skin = skin_mask_oklab(oklab)
     chroma = np.sqrt(oklab[..., 1] ** 2 + oklab[..., 2] ** 2)
     strong_skin = colour_skin & (chroma >= SKIN_CHROMA_FLOOR)
-    neural = _neural_masks_and_depth(srgb)
     if neural is not None:
         person, sky, depth_rank = neural
         method = "segformer-b0+depth-anything-v2-small" if depth_rank is not None else "segformer-b0"
@@ -236,6 +273,31 @@ def analyze_layers(srgb: np.ndarray, oklab: np.ndarray) -> LayerAnalysis:
     return LayerAnalysis(masks=masks, depth_rank_map=depth_rank, summaries=summaries,
                          method=method, depth_separation=sep,
                          person_present=bool(np.asarray(person).any()))
+
+
+def analyze_layers(srgb: np.ndarray, oklab: np.ndarray) -> LayerAnalysis:
+    """Full layer analysis at the given (analysis) resolution (single image)."""
+    return _analyze_with_neural(srgb, oklab, _neural_masks_and_depth(srgb))
+
+
+def analyze_layers_batch(srgb_list, oklab_list, batch_size: int = 16) -> list:
+    """Batched analyze_layers: one SegFormer/Depth forward per sub-batch on
+    CUDA fp16 (see neural_masks_for_batch), then identical per-image summaries.
+    Falls back per-image to the exact single-image heuristic when neural is
+    unavailable, so offline results are bit-identical to analyze_layers."""
+    srgb_list, oklab_list = list(srgb_list), list(oklab_list)
+    neural = neural_masks_for_batch(srgb_list, batch_size=batch_size)
+    if not neural:
+        return [analyze_layers(s, o) for s, o in zip(srgb_list, oklab_list)]
+    return [_analyze_with_neural(s, o, n) for s, o, n in zip(srgb_list, oklab_list, neural)]
+
+
+def encode_images_batch(srgb_list, batch_size: int = 16) -> list:
+    """Batched layer analyses for a list of gamma-sRGB arrays (fitter path):
+    neural SegFormer+Depth in fp16 batches on CUDA, heuristic otherwise."""
+    srgb_list = list(srgb_list)
+    oklabs = [linear_srgb_to_oklab(srgb_to_linear(s)) for s in srgb_list]
+    return analyze_layers_batch(srgb_list, oklabs, batch_size=batch_size)
 
 
 def semantic_layers(image, oklab: np.ndarray | None = None) -> list:
@@ -278,5 +340,6 @@ def resolve_named_mask(name: str, oklab: np.ndarray) -> np.ndarray:
 
 
 __all__ = ["LayerSummary", "LayerAnalysis", "semantic_layers", "analyze_layers",
+           "analyze_layers_batch", "neural_masks_for_batch", "encode_images_batch",
            "fallback_masks", "resolve_named_mask", "get_masks_for_scope",
            "neural_available", "SEG_MODEL", "DEPTH_MODEL"]

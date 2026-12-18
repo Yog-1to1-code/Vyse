@@ -12,7 +12,7 @@ import numpy as np
 
 from vyse_eye.grid_encoder import GRID, GridEncoding, cell_ref, encode_from_oklab
 from vyse_eye.image_io import load_srgb_float32
-from vyse_eye.layers import LayerSummary, analyze_layers
+from vyse_eye.layers import LayerSummary, analyze_layers, analyze_layers_batch
 from vyse_eye.oklab import linear_srgb_to_oklab, srgb_to_linear
 from vyse_eye.telemetry import Telemetry, compute_region_wb, compute_telemetry, estimate_key_light
 
@@ -108,13 +108,14 @@ def _v2_header(ir_w, ir_h, telemetry, layers, grid, depth_separation, layer_meth
     return "\n".join(lines)
 
 
-def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM, format: str = "v2") -> PhotoIR:
+def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM, format: str = "v2",
+                     _analysis=None) -> PhotoIR:
     h0, w0 = srgb.shape[:2]
     work = _downscale_for_analysis(srgb, analysis_max_dim)
     oklab = linear_srgb_to_oklab(srgb_to_linear(work))
     telemetry = compute_telemetry(oklab)
     grid = encode_from_oklab(oklab)
-    analysis = analyze_layers(work, oklab)
+    analysis = _analysis if _analysis is not None else analyze_layers(work, oklab)
     layers = analysis.summaries
     # Phase-2 telemetry enrichments: region WB, depth-aware key light, neural skin stats.
     telemetry.region_wb = {
@@ -176,6 +177,24 @@ def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM,
                    depth_separation=analysis.depth_separation, layer_method=analysis.method)
 
 
+def compile_photo_ir_batch(srgb_list, analysis_max_dim: int = ANALYSIS_MAX_DIM,
+                           format: str = "v2", batch_size: int = 16) -> list:
+    """Batched Photo-IR: SegFormer+Depth run in fp16 sub-batches on CUDA
+    (layers.analyze_layers_batch); telemetry/grid/text identical to calling
+    compile_photo_ir per image. This is the fitter's hot path at B=64."""
+    srgb_list = list(srgb_list)
+    works = [_downscale_for_analysis(s, analysis_max_dim) for s in srgb_list]
+    oklabs = [linear_srgb_to_oklab(srgb_to_linear(w)) for w in works]
+    analyses = analyze_layers_batch(works, oklabs, batch_size=batch_size)
+    return [compile_photo_ir(s, analysis_max_dim=analysis_max_dim, format=format, _analysis=a)
+            for s, a in zip(srgb_list, analyses)]
+
+
+def encode_images_batch(srgb_list, batch_size: int = 16, format: str = "v2") -> list:
+    """images_640 batch -> [PhotoIR] (batched neural Eye, see compile_photo_ir_batch)."""
+    return compile_photo_ir_batch(srgb_list, batch_size=batch_size, format=format)
+
+
 def encode_image(path_or_array, format: str = "v2") -> str:
     """Encode an image path or gamma-sRGB array -> Photo-IR string (v2 default)."""
     return compile_photo_ir(load_srgb_float32(path_or_array), format=format).text
@@ -185,4 +204,5 @@ def encode_image_ir(path_or_array, format: str = "v2") -> PhotoIR:
     return compile_photo_ir(load_srgb_float32(path_or_array), format=format)
 
 
-__all__ = ["PhotoIR", "compile_photo_ir", "encode_image", "encode_image_ir"]
+__all__ = ["PhotoIR", "compile_photo_ir", "compile_photo_ir_batch", "encode_images_batch",
+           "encode_image", "encode_image_ir"]

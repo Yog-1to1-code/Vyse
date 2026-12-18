@@ -5,17 +5,27 @@
   python fit_fivek_v2.py --probe                         # inspect the HF dataset: columns, modes, ICC, sizes
   python fit_fivek_v2.py --out /content/drive/MyDrive/vyse/fivek_v2 --limit 500 --in_col <c> --tgt_col <c>
 
-Pipeline: stream pair -> decode to linear sRGB -> QC (orientation/alignment) -> squash to a fixed bucket ->
-batched staged fit (B images in parallel on GPU) -> prune -> polish -> quantize -> JSON ops
--> deterministic <vision>/<critique>. One JSONL shard per batch (atomic write) => safe to resume.
+Pipeline (run_05 overhaul): ONE parquet shard at a time on local /tmp
+(prefetch N+1 while N fits, delete N after commit; 0 raw parquets on Drive)
+-> decode thumbnailled to 640px BEFORE ICC/float -> QC (orientation/alignment)
+-> 288x192 bucket -> batched staged fit (B=64 default, early-stopping stages)
+-> prune -> polish -> quantize -> JSON ops -> batched Photo-IR (SegFormer+Depth
+fp16 on CUDA) -> previews staged locally, then ONE atomic commit per parquet
+shard to Drive: fivek_shard_<pos>.jsonl + previews_<pos>.tar (2 files, no FUSE
+thrash). Startup compaction dedupes/indexes any pre-existing shards.
 
 !! `render()` is a MIRROR of Vyse-Engine v2.0. Param semantics here are my assumptions (see MIRROR notes).
 !! Before the full run, run parity: fitted JSON -> real NumPy engine vs. this mirror must agree (<0.3 dE).
 """
 from __future__ import annotations
-import argparse, glob, io, json, math, os, re, time
+import argparse, gc, glob, io, json, math, os, re, time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+# glibc arena cap must be in the env before the heavy lifting starts;
+# os.environ alone cannot retune a running process, so the launch
+# command/notebook sets MALLOC_ARENA_MAX=2 — this keeps child processes
+# (curl prefetcher) consistent too.
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 import numpy as np
 try:
     import torch
@@ -223,12 +233,24 @@ def mean_de(inp, tgt_ok, ph, vig_r):
     return de(render(inp, ph, vig_r), tgt_ok).mean((1, 2))
 
 
-def run_stage(inp, tgt_ok, vig_r, raw, alive, active, steps, lr):
+EARLY_STOP_TOL = 0.015   # mean-dE improvement over one check window (dE x100)
+EARLY_STOP_EVERY = 10    # steps between convergence checks
+
+
+def run_stage(inp, tgt_ok, vig_r, raw, alive, active, steps, lr,
+              early_stop_tol=EARLY_STOP_TOL, check_every=EARLY_STOP_EVERY):
+    """Adam stage with convergence early-stop: every ``check_every`` steps,
+    if mean dE improved by < ``early_stop_tol`` since the previous check the
+    stage stops instead of burning the full step budget (the old blind
+    390-step schedule dominated wall time at B=8; at B=64 a converged stage
+    wastes 64-image renders). First check only records the baseline, so a
+    stage always runs >= 2*check_every steps."""
     ps = [raw[k].requires_grad_(True) for k in active]
     opt = torch.optim.Adam(ps, lr=lr)
+    prev_de = None
     for t in range(steps):
         for g in opt.param_groups:
-            g["lr"] = lr * (0.15 + 0.85 * 0.5 * (1 + math.cos(math.pi * t / steps)))
+            g["lr"] = lr * (0.15 + 0.85 * 0.5 * (1 + math.cos(math.pi * t / max(steps, 1))))
         e = de(render(inp, phys(raw, alive), vig_r), tgt_ok)
         loss = (robust(e).mean((1, 2)) + reg(raw)).sum()      # sum over images => independent per-image fits
         opt.zero_grad(set_to_none=True)
@@ -237,6 +259,11 @@ def run_stage(inp, tgt_ok, vig_r, raw, alive, active, steps, lr):
         with torch.no_grad():
             for k in active:
                 raw[k].copy_(torch.max(torch.min(raw[k], torch.as_tensor(HIB[k], device=DEV)), torch.as_tensor(LOB[k], device=DEV)))
+        if check_every and (t + 1) % check_every == 0:
+            cur_de = float(e.detach().mean())
+            if prev_de is not None and (prev_de - cur_de) < early_stop_tol:
+                break
+            prev_de = cur_de
     for p in ps:
         p.requires_grad_(False)
 
@@ -265,7 +292,7 @@ def quantize(ph):
     return q
 
 
-def fit_batch(inp, tgt):
+def fit_batch(inp, tgt, early_stop_tol=EARLY_STOP_TOL):
     """inp/tgt [B,H,W,3] linear sRGB on DEV. Returns (quantised physical params, stats, alive)."""
     B, H, W, _ = inp.shape
     tgt_ok, vig_r = lin2ok(tgt), vig_profile(H, W)
@@ -273,7 +300,7 @@ def fit_batch(inp, tgt):
     alive = {k: torch.ones(B, d, device=DEV) for k, d in DIMS.items()}
     init_closed_form(inp, tgt, tgt_ok, raw)
     for active, steps in STAGES:                                # staged: global -> tone -> colour -> grade -> vignette
-        run_stage(inp, tgt_ok, vig_r, raw, alive, active, steps, lr=0.06)
+        run_stage(inp, tgt_ok, vig_r, raw, alive, active, steps, lr=0.06, early_stop_tol=early_stop_tol)
     cur = mean_de(inp, tgt_ok, phys(raw, alive), vig_r)
     for name, key, idx, thr in PRUNE:                           # backward elimination: an op must earn its place
         a2 = {k: v.clone() for k, v in alive.items()}
@@ -281,7 +308,7 @@ def fit_batch(inp, tgt):
         drop = (mean_de(inp, tgt_ok, phys(raw, a2), vig_r) - cur) < thr
         alive[key][:, idx] *= (~drop).float()[:, None]
         cur = mean_de(inp, tgt_ok, phys(raw, alive), vig_r)
-    run_stage(inp, tgt_ok, vig_r, raw, alive, list(DIMS), 50, lr=0.02)       # polish survivors
+    run_stage(inp, tgt_ok, vig_r, raw, alive, list(DIMS), 50, lr=0.02, early_stop_tol=early_stop_tol)  # polish survivors
     ph = phys(raw, alive)
     pre, q = mean_de(inp, tgt_ok, ph, vig_r), quantize(ph)
     post = mean_de(inp, tgt_ok, q, vig_r)
@@ -350,6 +377,18 @@ def photo_ir_and_telemetry(lin_t):
     gamma = _gamma_np(lin_t)
     ir = compile_photo_ir(gamma)
     return ir.text, telemetry_dict(lin_t.detach().cpu().numpy().astype(np.float32))
+
+
+def photo_ir_and_telemetry_batch(lin_list, batch_size=16):
+    """Batched Photo-IR for a whole fit batch: SegFormer+Depth run in fp16
+    sub-batches on CUDA (vyse_eye.compiler.compile_photo_ir_batch) instead
+    of one image per forward. Returns [(text, telemetry_dict), ...] aligned
+    with lin_list; texts are identical to the per-image path."""
+    from vyse_eye.compiler import compile_photo_ir_batch
+    lin_np = [t.detach().cpu().numpy().astype(np.float32) for t in lin_list]
+    gammas = [_gamma_np(t) for t in lin_list]
+    irs = compile_photo_ir_batch(gammas, batch_size=batch_size)
+    return [(ir.text, telemetry_dict(arr)) for ir, arr in zip(irs, lin_np)]
 
 
 def critique_text(f, q, i):
@@ -433,20 +472,21 @@ def align_pair(inp, tgt):                        # trap: orientation/EXIF mismat
     return torch.rot90(tgt, best[1], (0, 1)), best[0]
 
 
-def decode_srgb(b):
-    """Decode to linear sRGB, downscaled to <=640px long edge BEFORE float
-    conversion (Colab OOM fix, run_05): full-res float32 copies x4 decode
-    workers spiked worker RSS to 9-11GB and Colab's oom_monitor SIGKILLed
-    the process. Area resize (per-pixel ops commute: ICC matrix, gamma)
-    keeps bucket quality; align/fit inputs are <=640px by design anyway."""
+def decode_pil_thumbnail(b, max_dim=640):
+    """JPEG bytes -> RGB PIL image thumbnailled to <=640px, ICC-converted AT
+    640px. Order is the whole point (run_05 speed/memory overhaul):
+    exif_transpose -> thumbnail(BILINEAR) -> convert -> ICC profileToProfile
+    -> (caller) np.asarray float32. Running ICC + float conversion on a
+    12MP frame cost ~150MB and ~1s per image; at 640px it is ~1MB and
+    milliseconds. Per-pixel ops commute with area-ish resampling for the
+    288x192 fit buckets, and align() already works at <=640px."""
     from PIL import Image, ImageOps, ImageCms
+    resample = getattr(Image, "Resampling", Image).BILINEAR
     im = Image.open(io.BytesIO(b))
     icc = im.info.get("icc_profile")
-    im = ImageOps.exif_transpose(im).convert("RGB")
-    w, h = im.size
-    scale = 640.0 / max(w, h)
-    if scale < 1.0:
-        im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.BOX)
+    im = ImageOps.exif_transpose(im)
+    im.thumbnail((max_dim, max_dim), resample)
+    im = im.convert("RGB")
     if icc:                                       # trap: non-sRGB embedded profile (AdobeRGB/ProPhoto) mis-read as sRGB
         try:
             src = ImageCms.ImageCmsProfile(io.BytesIO(icc))
@@ -454,7 +494,46 @@ def decode_srgb(b):
                 im = ImageCms.profileToProfile(im, src, ImageCms.createProfile("sRGB"), renderingIntent=1, outputMode="RGB")
         except Exception:
             pass
-    return s2l(torch.from_numpy(np.asarray(im).astype(np.float32) / 255.0))
+    return im
+
+
+def decode_srgb(b):
+    """Decode to linear sRGB float32, thumbnailled to <=640px BEFORE any
+    float/ICC work (see decode_pil_thumbnail). Colab OOM fix, run_05:
+    full-res float32 copies x4 decode workers spiked RSS to 9-11GB."""
+    im = decode_pil_thumbnail(b, max_dim=640)
+    arr = np.asarray(im)
+    return s2l(torch.from_numpy(arr.astype(np.float32) / 255.0))
+
+
+def parquet_row_count(path):
+    """Row count from the parquet footer only (no row bytes read) — lets a
+    restarted run skip fully-done shards without touching their payload."""
+    import pyarrow.parquet as pq
+    return pq.ParquetFile(str(path)).metadata.num_rows
+
+
+def iter_parquet_rows(path, in_col, tgt_col, batch_size=4):
+    """Yield (key, in_bytes, tgt_bytes) per row of ONE parquet file.
+    Small batches: each row carries ~35MB of image bytes."""
+    import pyarrow.parquet as pq
+    pf = pq.ParquetFile(str(path))
+    for batch in pf.iter_batches(batch_size=batch_size):
+        for ex in batch.to_pylist():
+            yield (str(ex.get("id", ex.get("filename", ""))),
+                   ex[in_col]["bytes"], ex[tgt_col]["bytes"])
+
+
+def parquet_file_stream(path, a, global_start=0, start_idx_global=0):
+    """One parquet file as (global_idx, key, in_bytes, tgt_bytes) tuples;
+    global_idx = global_start + row position. Rows below start_idx_global
+    are counted but not yielded (whole-file fast-forward by the caller via
+    parquet_row_count avoids even opening done files)."""
+    idx = global_start
+    for key, bi, bt in iter_parquet_rows(path, a.in_col, a.tgt_col):
+        if idx >= start_idx_global:
+            yield idx, key or str(idx), bi, bt
+        idx += 1
 
 
 def hf_parquet_stream(a, start_idx=0):
@@ -465,20 +544,15 @@ def hf_parquet_stream(a, start_idx=0):
     start_idx fast-forwards whole files (resume rescans are O(remaining),
     not O(done) — critical with ~35MB rows)."""
     import glob as _glob
-    import pyarrow.parquet as pq
     paths = sorted(_glob.glob(a.parquet_path)) or [a.parquet_path]
     idx = 0
     for p in paths:
-        pf = pq.ParquetFile(p)
-        n_rows = pf.metadata.num_rows
+        n_rows = parquet_row_count(p)
         if idx + n_rows <= start_idx:  # whole file already processed
             idx += n_rows
             continue
-        for batch in pf.iter_batches(batch_size=4):  # small: rows carry ~35MB of image bytes each
-            for ex in batch.to_pylist():
-                if idx >= start_idx:
-                    yield idx, str(ex.get("id", ex.get("filename", idx))), ex[a.in_col]["bytes"], ex[a.tgt_col]["bytes"]
-                idx += 1
+        yield from parquet_file_stream(p, a, global_start=idx, start_idx_global=start_idx)
+        idx += n_rows
 
 
 def hf_stream(a):
@@ -505,14 +579,24 @@ def probe(a):
             print(k, "=", str(v)[:80])
 
 
-def prefetch(it, fn, n=6):                       # bounded decode-ahead; 2 workers = VM vCPU count (4 only contend + multiply transient RSS)
-    ex, q = ThreadPoolExecutor(2), deque()
-    for item in it:
-        q.append((item, ex.submit(fn, item)))
-        if len(q) >= n:
-            yield q.popleft()[1].result()
-    while q:
-        yield q.popleft()[1].result()
+def prefetch(it, fn, max_in_flight=4, workers=2, n=None):
+    """Bounded decode-ahead: at most ``max_in_flight`` submitted-but-unconsumed
+    items exist at any moment, so decoded buckets can never accumulate ahead
+    of the GPU (RAM stays flat regardless of shard size). ``workers=2``
+    matches Colab's 2 vCPUs (4 workers only contend + multiply transient
+    RSS). ``n`` is the legacy name for max_in_flight."""
+    if n is not None:
+        max_in_flight = n
+    ex, q = ThreadPoolExecutor(workers), deque()
+    try:
+        for item in it:
+            q.append(ex.submit(fn, item))
+            if len(q) >= max_in_flight:
+                yield q.popleft().result()
+        while q:
+            yield q.popleft().result()
+    finally:
+        ex.shutdown(wait=True)
 
 
 def fake_stream(n):                              # pipeline smoke test without network
@@ -524,12 +608,86 @@ def fake_stream(n):                              # pipeline smoke test without n
 
 
 # ----------------------------------------------------------------------------- driver
+SHARD_GLOBS = ("shard_*.jsonl", "fivek_shard_*.jsonl")   # legacy batch shards + per-parquet shards
+
+
+def _shard_files(out):
+    files = []
+    for pat in SHARD_GLOBS:
+        files.extend(glob.glob(os.path.join(out, pat)))
+    return sorted(files)
+
+
 def done_ids(out):
+    """All processed global idx: union of every shard file (legacy + fivek)
+    and index.json's done_idx (written by compaction/commit). Shards stay
+    authoritative; the index is a fast union for restarts."""
     d = set()
-    for p in glob.glob(os.path.join(out, "shard_*.jsonl")):
+    for p in _shard_files(out):
         for line in open(p):
-            d.add(json.loads(line)["idx"])
+            if line.strip():
+                d.add(json.loads(line)["idx"])
+    idx_path = os.path.join(out, "index.json")
+    if os.path.exists(idx_path):
+        try:
+            d.update(json.load(open(idx_path)).get("done_idx") or [])
+        except Exception:
+            pass
     return d
+
+
+def compact_existing_records(out, rewrite_duplicates=True):
+    """One-time startup compaction for pre-existing Drive runs (e.g. the 444
+    pilot records under vyse_runs/vyse_base_pilot500/data): dedupe by idx
+    across all shard files (first wins, files rewritten atomically only if
+    they actually contained duplicates), then write index.json —
+    {records, unique_idx, duplicates_removed, done_idx, contiguous_next_idx,
+    parquet_rows (preserved), shards[]}. Idempotent; safe to run every
+    startup. Returns the index dict."""
+    out = str(out)
+    seen: dict = {}
+    duplicates = 0
+    shard_stats = []
+    for p in _shard_files(out):
+        recs = [json.loads(l) for l in open(p) if l.strip()]
+        kept, local_dup = [], 0
+        for r in recs:
+            if r.get("idx") in seen:
+                duplicates += 1; local_dup += 1
+                continue
+            seen[r["idx"]] = r
+            kept.append(r)
+        if local_dup and rewrite_duplicates:
+            if kept:
+                write_named_shard(p, kept)
+            else:
+                os.remove(p)
+        shard_stats.append({"file": os.path.basename(p), "records": len(kept),
+                            "duplicates_removed": local_dup})
+    done_sorted = sorted(seen)
+    nxt = 0
+    while nxt in seen:
+        nxt += 1
+    idx_path = os.path.join(out, "index.json")
+    old = {}
+    if os.path.exists(idx_path):
+        try:
+            old = json.load(open(idx_path))
+        except Exception:
+            old = {}
+    index = dict(old)  # preserve parquet_rows/commits recorded by shard commits
+    index.update(records=len(done_sorted), unique_idx=len(done_sorted),
+                 duplicates_removed=duplicates, done_idx=done_sorted,
+                 contiguous_next_idx=nxt,
+                 max_idx=(max(done_sorted) if done_sorted else -1),
+                 shards=shard_stats,
+                 loose_previews=len(glob.glob(os.path.join(out, "previews", "*.jpg"))))
+    if os.path.isdir(out):
+        tmp = idx_path + f".tmp{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(index, f, sort_keys=True)
+        os.replace(tmp, idx_path)
+    return index
 
 
 def _save_preview(lin_t, path):
@@ -550,21 +708,51 @@ def _safe_id(key) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(key))[:80]
 
 
-def flush(items, a, shard_no):
+def _fit_with_split(inp, tgt, early_stop_tol=EARLY_STOP_TOL):
+    """fit_batch with OOM halving: B=64 is the default, but if a bucket's
+    activations ever exceed VRAM the batch is recursively split (64->32->…)
+    instead of crashing the shard. Stats/q are concatenated back in order."""
+    try:
+        return fit_batch(inp, tgt, early_stop_tol=early_stop_tol)
+    except RuntimeError as exc:
+        if "out of memory" not in str(exc).lower() or inp.shape[0] < 2:
+            raise
+        _memory_hygiene()
+        mid = inp.shape[0] // 2
+        q1, s1 = _fit_with_split(inp[:mid], tgt[:mid], early_stop_tol)
+        q2, s2 = _fit_with_split(inp[mid:], tgt[mid:], early_stop_tol)
+        q = {k: torch.cat([q1[k], q2[k]], 0) for k in q1}
+        st = {k: torch.cat([s1[k], s2[k]], 0) for k in s1}
+        return q, st
+
+
+def flush(items, a, shard_no=None, preview_dir=None, preview_sink=None):
+    """Fit one orientation bucket-batch, compile batched Photo-IR, write
+    previews (to preview_dir — local staging in shard mode, Drive only in
+    legacy mode) and return records. preview_sink, if given, collects the
+    preview paths written (for tar packing at parquet-shard commit)."""
     _require_torch()
     inp = torch.stack([it[2] for it in items]).to(DEV)
     tgt = torch.stack([it[3] for it in items]).to(DEV)
-    q, st = fit_batch(inp, tgt)
+    tol = getattr(a, "early_stop_tol", EARLY_STOP_TOL)
+    q, st = _fit_with_split(inp, tgt, early_stop_tol=tol)
+    eye_bs = getattr(a, "eye_batch_size", 16)
+    pir = photo_ir_and_telemetry_batch(list(inp), batch_size=eye_bs)
     recs = []
     for i, (idx, key, _, _, corr) in enumerate(items):
         # Photo-IR on the decoded input bucket (already in memory this pass)
-        photo_ir, tel_in = photo_ir_and_telemetry(inp[i])
+        photo_ir, tel_in = pir[i]
         tel_tgt = telemetry_dict(tgt[i].detach().cpu().numpy().astype(np.float32))
         if getattr(a, "save_grpo_previews", True):
-            pv_dir = os.path.join(a.out, "previews"); os.makedirs(pv_dir, exist_ok=True)
+            pv_dir = preview_dir or os.path.join(a.out, "previews")
+            os.makedirs(pv_dir, exist_ok=True)
             sid = _safe_id(key)
-            _save_preview(inp[i], os.path.join(pv_dir, f"{sid}_in.jpg"))
-            _save_preview(tgt[i], os.path.join(pv_dir, f"{sid}_tgt.jpg"))
+            pin = os.path.join(pv_dir, f"{sid}_in.jpg")
+            ptg = os.path.join(pv_dir, f"{sid}_tgt.jpg")
+            _save_preview(inp[i], pin)
+            _save_preview(tgt[i], ptg)
+            if preview_sink is not None:
+                preview_sink.extend([pin, ptg])
         rec = dict(idx=idx, id=key, split="test" if idx >= a.test_from else "train", schema=SCHEMA,
                    ops=ops_json(q, i), photo_ir=photo_ir, telemetry_in=tel_in, telemetry_tgt=tel_tgt,
                    align_corr=round(corr, 3),
@@ -577,11 +765,18 @@ def flush(items, a, shard_no):
 
 
 def _load_shards(out):
-    recs = []
-    for p in sorted(glob.glob(os.path.join(out, "shard_*.jsonl"))):
+    """All shard records (legacy shard_* + per-parquet fivek_shard_*),
+    deduped by idx first-wins (compaction normally guarantees uniqueness;
+    this keeps export safe even on an un-compacted dir)."""
+    recs, seen = [], set()
+    for p in _shard_files(out):
         for line in open(p):
             if line.strip():
-                recs.append(json.loads(line))
+                r = json.loads(line)
+                if r.get("idx") in seen:
+                    continue
+                seen.add(r.get("idx"))
+                recs.append(r)
     return recs
 
 
@@ -641,6 +836,22 @@ def write_shard(out, n, recs):
     os.replace(p + ".tmp", p)                    # atomic: a killed Colab never leaves a half shard
 
 
+def write_named_shard(path, recs):
+    """Atomic JSONL write to an exact path (staging checkpoints on /tmp)."""
+    path = str(path)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + f".tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write("\n".join(json.dumps(r) for r in recs) + ("\n" if recs else ""))
+    os.replace(tmp, path)
+
+
+def load_shard_records(path):
+    if not path or not os.path.exists(str(path)):
+        return []
+    return [json.loads(l) for l in open(path) if l.strip()]
+
+
 def _malloc_trim():
     """Return freed heap arenas to the OS (glibc retains them per-thread;
     with decode workers this inflated RSS for hours until OOM-killed)."""
@@ -651,19 +862,299 @@ def _malloc_trim():
         pass
 
 
-def run(a):
-    os.makedirs(a.out, exist_ok=True)
-    done, n_shard, buckets, dropped = done_ids(a.out), len(glob.glob(os.path.join(a.out, "shard_*.jsonl"))), {0: [], 1: []}, []
+def _memory_hygiene():
+    """Per-parquet-shard hygiene: gc + malloc_trim + CUDA cache release.
+    Called at every shard boundary (and on OOM-split retries) so peak RSS
+    from shard N can never compound into shard N+1."""
+    gc.collect()
+    _malloc_trim()
+    if _HAVE_TORCH and torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------------- 1-shard-at-a-time driver
+def fivek_shard_name(shard_pos):
+    return f"fivek_shard_{int(shard_pos):03d}.jsonl"
+
+
+def staging_dir_for(a):
+    """Local staging dir: explicit --staging_dir, else /tmp/vyse_out when
+    --out is on Drive FUSE (fast local SSD), else --out itself (local disk
+    is already fast; staging==final keeps dev runs simple)."""
+    if getattr(a, "staging_dir", None):
+        return str(a.staging_dir)
+    out = str(a.out)
+    if out.startswith("/content/drive"):
+        return "/tmp/vyse_out"
+    return out
+
+
+def parse_fivek_spec(spec, repo="logasja/mit-adobe-fivek"):
+    """'c/train:0:44,c/test:0:13' -> HF parquet descriptors in order.
+    Each entry: config/prefix:start:count_of_split_files (start = first
+    file index, count = total files in that split, e.g. 44 for c/train)."""
+    descs = []
+    for part in str(spec or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        path_part, start_s, total_s = part.rsplit(":", 2)
+        config, prefix = path_part.split("/", 1)
+        start, total = int(start_s), int(total_s)
+        for i in range(start, total):
+            fn = f"{prefix}-{i:05d}-of-{total:05d}.parquet"
+            descs.append({"filename": fn,
+                          "url": f"https://huggingface.co/datasets/{repo}/resolve/main/{config}/{fn}",
+                          "repo_id": repo})
+    return descs
+
+
+def fivek_c_train_descriptors(n, repo="logasja/mit-adobe-fivek", total=44):
+    return parse_fivek_spec(f"c/train:0:{total}", repo)[:int(n)] if n else []
+
+
+def shard_descriptors(a):
+    """Ordered parquet shard descriptors from --shard_manifest / --shard_url
+    / --fivek_spec / --fivek_c_train / --parquet_path (local files). Each:
+    {filename, url?, repo_id?, local_path?, rows?}."""
+    descs = []
+    if getattr(a, "shard_manifest", None):
+        man = json.load(open(a.shard_manifest))
+        for e in man:
+            d = dict(e)
+            d.setdefault("filename", os.path.basename(d.get("path", d.get("url", ""))))
+            descs.append(d)
+    for raw in (getattr(a, "shard_url", None) or []):
+        for u in str(raw).split(","):
+            u = u.strip()
+            if u:
+                descs.append({"filename": os.path.basename(u.split("?")[0]), "url": u})
+    descs.extend(parse_fivek_spec(getattr(a, "fivek_spec", "") or "", getattr(a, "hf_repo", "logasja/mit-adobe-fivek")))
+    descs.extend(fivek_c_train_descriptors(getattr(a, "fivek_c_train", 0) or 0, getattr(a, "hf_repo", "logasja/mit-adobe-fivek")))
+    if getattr(a, "parquet_path", None):
+        import glob as _g
+        for p in (sorted(_g.glob(a.parquet_path)) or [a.parquet_path]):
+            descs.append({"filename": os.path.basename(str(p)), "local_path": str(p)})
+    counts = [int(x) for x in str(getattr(a, "row_counts", "") or "").split(",") if x.strip()]
+    for i, d in enumerate(descs):
+        if i < len(counts) and "rows" not in d:
+            d["rows"] = counts[i]
+    return descs
+
+
+def download_shard_descriptor(desc, dest_dir):
+    """Download ONE parquet shard to local disk (never Drive). Uses
+    hf_hub_download when a repo_id+filename descriptor is given and
+    huggingface_hub is installed (honouring HF_HUB_ENABLE_HF_TRANSFER=1
+    when hf_transfer is present); otherwise resumable curl (-C -) to a
+    .part file, atomically renamed on completion. HF_TOKEN env is sent
+    as a bearer header when present. Returns the local Path."""
+    import subprocess
+    if desc.get("local_path"):
+        return desc["local_path"]
+    dest_dir = str(dest_dir)
+    os.makedirs(dest_dir, exist_ok=True)
+    filename = desc.get("filename") or os.path.basename(desc.get("url", "shard.parquet"))
+    dest = os.path.join(dest_dir, filename)
+    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+        return dest
+    if desc.get("repo_id") and desc.get("filename"):
+        try:
+            import hf_transfer  # noqa: F401  (optional accelerator; enabling is via env)
+            os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+        except Exception:
+            pass
+        try:
+            from huggingface_hub import hf_hub_download
+            return hf_hub_download(desc["repo_id"], desc["filename"], repo_type="dataset",
+                                   local_dir=dest_dir, token=os.environ.get("HF_TOKEN") or None)
+        except ImportError:
+            pass  # fall through to curl
+    url = desc.get("url") or (
+        f"https://huggingface.co/datasets/{desc['repo_id']}/resolve/main/{desc['filename']}")
+    part = dest + ".part"
+    cmd = ["curl", "-L", "--fail", "-C", "-", "-o", part, url]
+    if os.environ.get("HF_TOKEN"):
+        cmd[2:2] = ["-H", f"Authorization: Bearer {os.environ['HF_TOKEN']}"]
+    subprocess.run(cmd, check=True)
+    os.replace(part, dest)
+    return dest
+
+
+def process_parquet_file(path, shard_pos, a, done, staging_dir, preview_dir, row_start):
+    """Fit ONE parquet file into the staging dir (local disk), checkpointing
+    the staged shard_<pos> JSONL after every batch so a worker death on the
+    same VM resumes mid-shard without refitting. Returns dict(rows, complete,
+    shortcut, idxs, staged_path). complete=False only when --limit cuts the
+    shard short (caller must NOT commit a partial shard to Drive)."""
+    n_rows = parquet_row_count(path)
+    staged_path = os.path.join(staging_dir, fivek_shard_name(shard_pos))
+    staged_recs = load_shard_records(staged_path)
+    staged_idxs = {r["idx"] for r in staged_recs if isinstance(r.get("idx"), int)}
+    skip = set(done) | staged_idxs
+    rng = range(row_start, row_start + n_rows)
+    if n_rows and all(i in skip for i in rng):
+        return dict(rows=n_rows, complete=True, shortcut=True, idxs=set(rng), staged_path=staged_path)
+    buckets, pending_dropped, sink = {0: [], 1: []}, [], []
+    t0 = time.time()
+
+    def prep(item):
+        idx, key, bi, bt = item
+        if idx in skip or (a.limit and idx >= a.limit):
+            return idx, key, None, None, 0.0
+        li, lt = decode_srgb(bi), decode_srgb(bt)
+        lt, corr = align_pair(li, lt)
+        if corr < a.min_corr:
+            return idx, key, None, None, corr
+        return idx, key, to_bucket(li), to_bucket(lt), corr
+
+    def flush_bucket(b):
+        if not b:
+            return
+        staged_recs.extend(flush(list(b), a, shard_pos, preview_dir=preview_dir, preview_sink=sink))
+        staged_recs.extend(pending_dropped); pending_dropped.clear()
+        b.clear()
+        write_named_shard(staged_path, staged_recs)   # /tmp checkpoint, atomic + cheap
+        print(f"parquet {shard_pos}: staged {len(staged_recs)} records "
+              f"({(time.time() - t0) / max(len(staged_recs), 1):.2f}s/photo this shard)", flush=True)
+
+    hit_limit, last_idx = False, row_start - 1
+    src = parquet_file_stream(path, a, global_start=row_start)
+    for idx, key, bi_, bt_, corr in prefetch(src, prep):   # 2 workers, max_in_flight=4
+        last_idx = idx
+        if a.limit and idx >= a.limit:
+            hit_limit = True
+            break
+        if bi_ is None:
+            if corr < a.min_corr:
+                pending_dropped.append(dict(idx=idx, id=key, dropped="misaligned", align_corr=round(corr, 3)))
+            continue
+        b = buckets[int(bi_.shape[0] > bi_.shape[1])]
+        b.append((idx, key, bi_, bt_, corr))
+        if len(b) >= a.batch:
+            flush_bucket(b)
+    for b in buckets.values():
+        flush_bucket(b)
+    if pending_dropped:
+        staged_recs.extend(pending_dropped); pending_dropped.clear()
+    if staged_recs:
+        write_named_shard(staged_path, staged_recs)
+    complete = not hit_limit and last_idx >= row_start + n_rows - 1
+    return dict(rows=n_rows, complete=complete, shortcut=False,
+                idxs={r["idx"] for r in staged_recs if isinstance(r.get("idx"), int)},
+                staged_path=staged_path)
+
+
+def run_shard_driver(a, descs, staging_dir):
+    """1-shard-at-a-time driver: shard N+1 downloads to /tmp/vyse_parquet/
+    on a 1-thread prefetcher while the GPU fits shard N from /tmp/vyse_out
+    staging; on completion exactly 2 files (jsonl + previews tar) are
+    atomically copied to Drive and the parquet is deleted from /tmp.
+    Peak /tmp stays < ~5GB (current + next shard); Drive holds 0 raw
+    parquets. Fully-done shards are skipped without download when their
+    row count is known (index.json parquet_rows / manifest / --row_counts)."""
+    from training.preview_store import commit_staged_shard, record_parquet_rows
+    final_out, staging_dir = str(a.out), str(staging_dir)
+    drive_mode = os.path.abspath(staging_dir) != os.path.abspath(final_out)
+    preview_dir = os.path.join(staging_dir, "previews")
+    os.makedirs(preview_dir, exist_ok=True)
+    os.makedirs(getattr(a, "tmp_parquet_dir", "/tmp/vyse_parquet"), exist_ok=True)
+    done = done_ids(final_out)
+    if drive_mode:
+        done |= done_ids(staging_dir)
+    index_rows = {}
+    idx_file = os.path.join(final_out, "index.json")
+    if os.path.exists(idx_file):
+        try:
+            index_rows = {int(k): int(v) for k, v in (json.load(open(idx_file)).get("parquet_rows") or {}).items()}
+        except Exception:
+            index_rows = {}
+
+    def rows_known(pos, desc):
+        return desc.get("rows") or index_rows.get(pos)
+
+    def skippable(pos, desc, start):
+        r = rows_known(pos, desc)
+        return r is not None and all(i in done for i in range(start, start + int(r)))
+
+    row_start, pos = 0, 0
+    dl_ex = ThreadPoolExecutor(1)
+    fut = None
+    t0 = time.time()
+    try:
+        while pos < len(descs):
+            desc = descs[pos]
+            if skippable(pos, desc, row_start):
+                r = int(rows_known(pos, desc))
+                if fut is not None:  # prefetched speculatively: discard + delete
+                    try:
+                        os.remove(str(fut.result()))
+                    except Exception:
+                        pass
+                    fut = None
+                print(f"parquet {pos}: skip download ({r} rows already done)", flush=True)
+                row_start += r; pos += 1
+                continue
+            if fut is None:
+                fut = dl_ex.submit(download_shard_descriptor, desc, a.tmp_parquet_dir)
+            path = fut.result(); fut = None
+            # prefetch N+1 while N fits (unless N+1 is provably skippable)
+            if pos + 1 < len(descs):
+                rk = rows_known(pos, desc)
+                nxt_start = row_start + int(rk) if rk else None
+                if nxt_start is None or not skippable(pos + 1, descs[pos + 1], nxt_start):
+                    fut = dl_ex.submit(download_shard_descriptor, descs[pos + 1], a.tmp_parquet_dir)
+            res = process_parquet_file(path, pos, a, done, staging_dir, preview_dir, row_start)
+            done |= res["idxs"]
+            if res["complete"] and res["shortcut"]:
+                record_parquet_rows(final_out, pos, res["rows"])
+                print(f"parquet {pos}: already done, recorded rows={res['rows']}", flush=True)
+            elif res["complete"]:
+                if drive_mode:
+                    pvs = sorted(glob.glob(os.path.join(preview_dir, "*.jpg")))
+                    commit_staged_shard(staging_dir, final_out, pos, pvs, rows=res["rows"])
+                    print(f"parquet {pos}: committed fivek_shard_{pos:03d}.jsonl + "
+                          f"previews_{pos:03d}.tar to Drive, parquet deleted from /tmp", flush=True)
+                else:
+                    record_parquet_rows(final_out, pos, res["rows"])
+                    print(f"parquet {pos}: done ({res['rows']} rows, local out)", flush=True)
+            else:
+                print(f"parquet {pos}: PARTIAL (limit reached) — staged checkpoint kept at "
+                      f"{res['staged_path']}, NOT committed; rerun resumes it", flush=True)
+            if not desc.get("local_path") and getattr(a, "delete_downloaded_parquet", True):
+                for p in (str(path), str(path) + ".part"):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            _memory_hygiene()
+            row_start += res["rows"]
+            pos += 1
+            if not res["complete"]:
+                break
+            print(f"elapsed {(time.time() - t0) / 60:.1f} min, idx now {row_start}", flush=True)
+    finally:
+        dl_ex.shutdown(wait=True, cancel_futures=True)
+    print_summary(final_out)
+    if getattr(a, "export_sft", True):
+        counts = export_sft(final_out)
+        print(f"SFT export: {counts} -> {final_out}/dataset_train.jsonl + dataset_val.jsonl")
+
+
+def _run_legacy_stream(a):
+    """Pre-overhaul loop (fake smoke + HF streaming fallback): per-batch
+    shards straight to --out. Kept for --fake and non-parquet HF streaming;
+    the shard driver above is the production Colab path."""
+    done, n_shard, buckets, dropped = done_ids(a.out), len(_shard_files(a.out)), {0: [], 1: []}, []
     _start = 0
     while _start in done:
         _start += 1
-    src = fake_stream(a.fake) if a.fake else (
-        hf_parquet_stream(a, start_idx=_start) if getattr(a, "parquet_path", None) else hf_stream(a))
+    src = fake_stream(a.fake) if a.fake else hf_stream(a)
 
     def prep(item):
-        # Memory fix (Colab OOM, run_05): decode+align+bucket INSIDE the
-        # prefetch worker so futures hold only tiny 288x192 buckets, not
-        # full-res float32 pairs (~300MB each x queue depth OOM-killed us).
         idx, key, bi, bt = item
         if idx in done or (a.limit and idx >= a.limit): return idx, key, None, None, 0.0
         li, lt = (bi, bt) if a.fake else (decode_srgb(bi), decode_srgb(bt))
@@ -691,6 +1182,20 @@ def run(a):
     if getattr(a, "export_sft", True):
         counts = export_sft(a.out)
         print(f"SFT export: {counts} -> {a.out}/dataset_train.jsonl + dataset_val.jsonl")
+
+
+def run(a):
+    os.makedirs(a.out, exist_ok=True)
+    if getattr(a, "compact_on_start", True):
+        index = compact_existing_records(a.out)
+        print(f"compaction: records={index.get('records')} unique={index.get('unique_idx')} "
+              f"duplicates_removed={index.get('duplicates_removed')} "
+              f"contiguous_next={index.get('contiguous_next_idx')}", flush=True)
+    descs = [] if a.fake else shard_descriptors(a)
+    if descs:
+        run_shard_driver(a, descs, staging_dir_for(a))
+    else:
+        _run_legacy_stream(a)
 
 
 # ----------------------------------------------------------------------------- parity (torch mirror vs NumPy engine)
@@ -842,11 +1347,20 @@ def selftest(a):
     q, st = fit_batch(inp, tgt)
     print(f"fit {B} imgs in {time.time() - t0:.1f}s on {DEV}")
     print("dE identity %.2f -> fitted(quantised) %.2f | explained %.2f" % (st["de_id"].mean(), st["de_q"].mean(), st["explained"].mean()))
+    max_fp = 0.0
     for k in DIMS:
         tz, fz = T[k].abs().sum(1) == 0, q[k].abs().sum(1) == 0
         fp = float(((~fz) & tz).float().sum() / tz.float().sum().clamp_min(1)); miss = float((fz & ~tz).float().sum() / (~tz).float().sum().clamp_min(1))
         err = float((q[k] - T[k]).abs()[~tz].mean()) if (~tz).any() else 0.
+        max_fp = max(max_fp, fp)
         print(f"  {k:6s} false-pos {fp:4.0%}  missed {miss:4.0%}  mean|err| on true ops {err:.4f}")
+    # early-stopping gate (run_05 overhaul): recovery must stay accurate
+    # with zero false positives on every op group.
+    gate_ok = float(st["de_q"].mean()) <= 0.55 and max_fp == 0.0
+    print(f"SELFTEST GATE {'PASS' if gate_ok else 'FAIL'}: "
+          f"mean fitted dE {float(st['de_q'].mean()):.2f} (<=0.55), max false-pos {max_fp:.0%} (0%)")
+    if not gate_ok:
+        raise SystemExit("SELFTEST GATE FAIL — do not launch the full fit; tune early_stop_tol/prune first")
     r = ops_json(q, 0)
     print(json.dumps(r)[:400])
     print(vision_text(q, 0, telemetry_dict(tgt[0].detach().cpu().numpy().astype(np.float32))))
@@ -862,7 +1376,31 @@ if __name__ == "__main__":
     ap.add_argument("--split_name", default="train")
     ap.add_argument("--in_col", default="original"); ap.add_argument("--tgt_col", default="c")
     ap.add_argument("--out", default="fivek_v2_out"); ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--batch", type=int, default=32); ap.add_argument("--fake", type=int, default=0)
+    ap.add_argument("--batch", type=int, default=64,
+                    help="fit batch per orientation bucket (64x192x288 float32 ~42MB VRAM; auto-halves on CUDA OOM)")
+    ap.add_argument("--fake", type=int, default=0)
+    ap.add_argument("--staging_dir", default=None,
+                    help="local staging dir for shard JSONL+previews before Drive commit (default /tmp/vyse_out when --out is on Drive, else --out)")
+    ap.add_argument("--tmp_parquet_dir", default="/tmp/vyse_parquet",
+                    help="local SSD dir for the ONE downloaded parquet shard at a time (never Drive)")
+    ap.add_argument("--shard_url", action="append", default=None,
+                    help="repeatable/comma-separated parquet URL(s); downloaded 1 at a time to --tmp_parquet_dir, deleted after commit")
+    ap.add_argument("--shard_manifest", default=None,
+                    help="JSON list of {url|repo_id+filename, rows?} shard descriptors, processed in order")
+    ap.add_argument("--fivek_spec", default="",
+                    help="e.g. 'c/train:0:44,c/test:0:13,c/validation:0:7' — HF parquet shards in order")
+    ap.add_argument("--fivek_c_train", type=int, default=0,
+                    help="shorthand: first N shards of c/train-000xx-of-00044")
+    ap.add_argument("--row_counts", default="",
+                    help="comma-separated parquet row counts aligned with the shard list (enables download-free skip of done shards)")
+    ap.add_argument("--keep-parquet", dest="delete_downloaded_parquet", action="store_false",
+                    help="do not delete downloaded parquets from /tmp after commit (default: delete; local --parquet_path files are never deleted)")
+    ap.add_argument("--no-compact", dest="compact_on_start", action="store_false",
+                    help="skip startup compaction/indexing of existing --out shards")
+    ap.add_argument("--eye_batch_size", type=int, default=16,
+                    help="SegFormer/Depth sub-batch for batched Photo-IR on CUDA fp16")
+    ap.add_argument("--early_stop_tol", type=float, default=EARLY_STOP_TOL,
+                    help="stop an Adam stage when mean dE improves < tol over 10 steps (default 0.015)")
     ap.add_argument("--test_from", type=int, default=4500); ap.add_argument("--min_corr", type=float, default=.6)
     ap.add_argument("--min_explained", type=float, default=.35)
     ap.add_argument("--profile", choices=["base", "vision"], default="base",
