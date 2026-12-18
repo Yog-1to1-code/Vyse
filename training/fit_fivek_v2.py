@@ -791,12 +791,13 @@ class _BoundedColumnValues:
     # -- setup ---------------------------------------------------------------
     def _resolve_max_def(self, field):
         parts = field.split(".")
-        f = self._pf.schema_arrow.get_field(parts[0])
+        f = self._pf.schema_arrow.field(parts[0])
         for part in parts[1:]:
             import pyarrow as pa
             if not pa.types.is_struct(f.type):
                 raise _UnsupportedLayout(f"field path {field} through non-struct")
-            f = f.type.get_field(part)
+            getter = getattr(f.type, "get_field", None) or getattr(f.type, "field")
+            f = getter(part)
         import pyarrow as pa
         if pa.types.is_list(f.type):
             raise _UnsupportedLayout(f"repeated field {field}")
