@@ -229,6 +229,113 @@ def test_shard_driver_prefetches_ahead(tmp_path, monkeypatch):
     assert 'release_unused' in main_src
 
 
+# ---------------------------------------------------------------- launcher env order (run_05c)
+def test_launcher_exports_env_before_python():
+    txt = (ROOT / "training" / "launch_fit.sh").read_text()
+    for var in ("MALLOC_ARENA_MAX=2", "ARROW_DEFAULT_MEMORY_POOL=system", "HF_HUB_DISABLE_XET=1"):
+        assert f"export {var}" in txt
+        assert txt.index(f"export {var}") < txt.index("exec python3")
+    assert "hf_token" in txt  # token-file resolution before exec
+
+
+# ---------------------------------------------------------------- subprocess downloader
+def test_download_runs_curl_subprocess_with_token(tmp_path, monkeypatch):
+    import subprocess as sp
+    monkeypatch.setenv("HF_TOKEN", "tok-secret-123")
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        part = cmd[cmd.index("-o") + 1]
+        Path(part).parent.mkdir(parents=True, exist_ok=True)
+        Path(part).write_bytes(b"PARQUETBYTES")
+        return sp.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    dest = fit.download_shard_descriptor(
+        {"filename": "c/train-00000-of-00044.parquet",
+         "url": "https://huggingface.co/datasets/r/resolve/main/c/train-00000-of-00044.parquet",
+         "repo_id": "r"}, str(tmp_path))
+    assert Path(dest).read_bytes() == b"PARQUETBYTES"
+    cmd = calls[0]
+    assert cmd[0] == "curl" and "--retry" in cmd and "-C" in cmd
+    assert any("Authorization: Bearer tok-secret-123" in c for c in cmd)
+
+
+def test_download_fallback_is_isolated_subprocess(tmp_path, monkeypatch):
+    import subprocess as sp
+    monkeypatch.setenv("HF_TOKEN", "tok2")
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw.get("env") or {}))
+        if cmd[0] == "curl":
+            raise sp.CalledProcessError(22, cmd)
+        # isolated python subprocess fallback: honour the env contract
+        dest = Path(kw["env"]["VYSE_DL_DIR"]) / kw["env"]["VYSE_DL_FILE"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"FALLBACK")
+        return sp.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    dest = fit.download_shard_descriptor(
+        {"filename": "c/train-00001-of-00044.parquet",
+         "url": "https://huggingface.co/x", "repo_id": "r"}, str(tmp_path))
+    assert Path(dest).read_bytes() == b"FALLBACK"
+    assert calls[1][0][1] == "-c"  # isolated subprocess, never in-process hub
+    assert calls[1][1].get("HF_HUB_DISABLE_XET") == "1"
+
+
+# ---------------------------------------------------------------- preflight
+def test_preflight_requires_token_for_remote(tmp_path, monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    a = argparse.Namespace(out=str(tmp_path / "data"))
+    with pytest.raises(SystemExit, match="PREFLIGHT FAIL.*HF_TOKEN"):
+        fit.preflight(a, [{"filename": "c/train-00000-of-00044.parquet", "url": "https://x/y", "repo_id": "r"}], a.out)
+
+
+def test_preflight_head_and_index(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "tok")
+    a = argparse.Namespace(out=str(tmp_path / "data"))
+    (tmp_path / "data").mkdir()
+    descs = [{"filename": "c/train-00000-of-00044.parquet", "url": "https://h/first", "repo_id": "r"},
+             {"filename": "c/train-00043-of-00044.parquet", "url": "https://h/last", "repo_id": "r"}]
+    monkeypatch.setattr(fit, "_http_head_status", lambda url, timeout=10: 200)
+    rep = fit.preflight(a, descs, a.out)
+    assert rep["records"] == 0
+    monkeypatch.setattr(fit, "_http_head_status", lambda url, timeout=10: 404)
+    with pytest.raises(SystemExit, match="PREFLIGHT FAIL.*unreachable"):
+        fit.preflight(a, descs, a.out)
+    # corrupt index fails fast
+    (tmp_path / "data" / "index.json").write_text("{not json")
+    monkeypatch.setattr(fit, "_http_head_status", lambda url, timeout=10: 200)
+    with pytest.raises(SystemExit, match="PREFLIGHT FAIL.*corrupt index"):
+        fit.preflight(a, descs, a.out)
+    # local-only shards need no token
+    monkeypatch.delenv("HF_TOKEN")
+    (tmp_path / "data" / "index.json").unlink()
+    fit.preflight(a, [{"filename": "x.parquet", "local_path": "/tmp/x.parquet"}], a.out)
+
+
+# ---------------------------------------------------------------- telemetry line
+def test_telemetry_line_format(tmp_path, capsys):
+    f1 = tmp_path / "a.parquet"; f1.write_bytes(b"x" * 2048)
+    line = fit._telemetry_line(3, 80, 40.0, tmp_dirs=[str(tmp_path)])
+    for frag in ("TELEMETRY shard=3", "records=80", "s/photo=0.50", "VmRSS_GB=", "arrow_MB=", "vram_GB=", "tmp_GB="):
+        assert frag in line
+
+
+# ---------------------------------------------------------------- full spec URL builder
+def test_fivek_full_spec_first_last():
+    descs = fit.parse_fivek_spec("c/train:0:44")
+    assert descs[0]["filename"] == "c/train-00000-of-00044.parquet"
+    assert descs[-1]["filename"] == "c/train-00043-of-00044.parquet"
+    assert descs[-1]["url"].endswith("/c/train-00043-of-00044.parquet")
+    small = fit.fivek_c_train_descriptors(2)
+    assert [d["filename"] for d in small] == [
+        "c/train-00000-of-00044.parquet", "c/train-00001-of-00044.parquet"]
+
+
 # ---------------------------------------------------------------- notebook launch env
 def test_notebook_enforces_tmp_and_arena():
     txt = (ROOT / "notebooks" / "01_vyse_prepare_data.ipynb").read_text()

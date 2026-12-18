@@ -5,14 +5,20 @@
   python fit_fivek_v2.py --probe                         # inspect the HF dataset: columns, modes, ICC, sizes
   python fit_fivek_v2.py --out /content/drive/MyDrive/vyse/fivek_v2 --limit 500 --in_col <c> --tgt_col <c>
 
-Pipeline (run_05 overhaul): ONE parquet shard at a time on local /tmp
-(prefetch N+1 while N fits, delete N after commit; 0 raw parquets on Drive)
--> decode thumbnailled to 640px BEFORE ICC/float -> QC (orientation/alignment)
--> 288x192 bucket -> batched staged fit (B=64 default, early-stopping stages)
--> prune -> polish -> quantize -> JSON ops -> batched Photo-IR (SegFormer+Depth
-fp16 on CUDA) -> previews staged locally, then ONE atomic commit per parquet
-shard to Drive: fivek_shard_<pos>.jsonl + previews_<pos>.tar (2 files, no FUSE
-thrash). Startup compaction dedupes/indexes any pre-existing shards.
+Pipeline (run_05 overhaul): startup PREFLIGHT (Drive space, HF_TOKEN,
+first/last shard HEAD, index integrity — fail in seconds, before ML weights)
+-> shard downloads in SUBPROCESSES only (curl; worker RSS never holds
+download buffers) -> ONE parquet shard at a time on local /tmp (streamed
+iter_batches, Arrow pool released per batch/shard; delete after commit;
+0 raw parquets on Drive) -> decode thumbnailled to 640px BEFORE ICC/float
+-> QC (orientation/alignment) -> 288x192 bucket -> batched staged fit
+(B=64 default, early-stopping stages, quantization-aware polish) -> batched
+Photo-IR (SegFormer+Depth fp16 on CUDA) -> previews staged locally, then ONE
+atomic commit per parquet shard to Drive: fivek_shard_<pos>.jsonl +
+previews_<pos>.tar (2 files, no FUSE thrash) + one TELEMETRY line per shard
+(records, s/photo, VmRSS, Arrow MB, VRAM, /tmp GB). Launch via
+training/launch_fit.sh (exports MALLOC_ARENA_MAX=2,
+ARROW_DEFAULT_MEMORY_POOL=system, HF_HUB_DISABLE_XET=1 BEFORE python).
 
 !! `render()` is a MIRROR of Vyse-Engine v2.0. Param semantics here are my assumptions (see MIRROR notes).
 !! Before the full run, run parity: fitted JSON -> real NumPy engine vs. this mirror must agree (<0.3 dE).
@@ -607,9 +613,11 @@ def iter_parquet_rows(path, in_col, tgt_col, batch_size=4):
     import pyarrow.parquet as pq
     pf = pq.ParquetFile(str(path), memory_map=False)
     for batch in pf.iter_batches(batch_size=batch_size):
-        for ex in batch.to_pylist():
+        rows = batch.to_pylist()
+        for ex in rows:
             yield (str(ex.get("id", ex.get("filename", ""))),
                    ex[in_col]["bytes"], ex[tgt_col]["bytes"])
+        del rows, batch   # drop refs before next batch materializes
         try:
             pa.default_memory_pool().release_unused()
         except Exception:
@@ -1058,13 +1066,30 @@ def shard_descriptors(a):
     return descs
 
 
+def _download_isolated_hub(desc, dest_dir, dest):
+    """Fallback downloader in an ISOLATED python subprocess (never in-process:
+    hub/Xet buffers must not enter worker RSS). Params via env, not argv."""
+    import subprocess, sys
+    env = dict(os.environ)
+    env["HF_HUB_DISABLE_XET"] = "1"
+    env["VYSE_DL_REPO"] = desc["repo_id"]
+    env["VYSE_DL_FILE"] = desc["filename"]
+    env["VYSE_DL_DIR"] = str(dest_dir)
+    code = ("import os; from huggingface_hub import hf_hub_download; "
+            "hf_hub_download(os.environ['VYSE_DL_REPO'], os.environ['VYSE_DL_FILE'], "
+            "repo_type='dataset', local_dir=os.environ['VYSE_DL_DIR'], "
+            "token=os.environ.get('HF_TOKEN') or None)")
+    subprocess.run([sys.executable, "-c", code], check=True, env=env, capture_output=True)
+    return dest
+
+
 def download_shard_descriptor(desc, dest_dir):
-    """Download ONE parquet shard to local disk (never Drive) in a SUBPROCESS
-    (curl, resumable -C - to a .part file, atomic rename): download buffers
-    then never live in the fit worker's RSS (run_05b RSS-spike isolation —
-    in-process Xet/hub downloads during fitting are a prime suspect).
-    hf_hub_download (Xet disabled) is the fallback if curl is unavailable.
-    HF_TOKEN env is sent as a bearer header when present."""
+    """Download ONE parquet shard to local disk (never Drive) in a SUBPROCESS:
+    curl (-L --fail -C - --retry 3, HF_TOKEN bearer header) to a .part file,
+    atomically renamed. Download buffers live in the curl process, never in
+    worker RSS (run_05b invariant). If curl is unavailable/fails, an isolated
+    `python -c` hub-download subprocess (Xet disabled) is used instead —
+    still never in-process."""
     import subprocess
     if desc.get("local_path"):
         return desc["local_path"]
@@ -1077,7 +1102,8 @@ def download_shard_descriptor(desc, dest_dir):
     url = desc.get("url") or (
         f"https://huggingface.co/datasets/{desc['repo_id']}/resolve/main/{desc['filename']}")
     part = dest + ".part"
-    cmd = ["curl", "-L", "--fail", "-C", "-", "-o", part, url]
+    cmd = ["curl", "-L", "--fail", "-C", "-", "--retry", "3", "--retry-all-errors",
+           "--retry-delay", "2", "-o", part, url]
     if os.environ.get("HF_TOKEN"):
         cmd[2:2] = ["-H", f"Authorization: Bearer {os.environ['HF_TOKEN']}"]
     try:
@@ -1089,11 +1115,9 @@ def download_shard_descriptor(desc, dest_dir):
             os.remove(part)
         except OSError:
             pass
-    # Fallback: hub download with Xet off (buffers stay bounded/accounted).
-    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-    from huggingface_hub import hf_hub_download
-    return hf_hub_download(desc["repo_id"], desc["filename"], repo_type="dataset",
-                           local_dir=dest_dir, token=os.environ.get("HF_TOKEN") or None)
+    if not desc.get("repo_id"):
+        raise
+    return _download_isolated_hub(desc, dest_dir, dest)
 
 
 def process_parquet_file(path, shard_pos, a, done, staging_dir, preview_dir, row_start):
@@ -1160,6 +1184,111 @@ def process_parquet_file(path, shard_pos, a, done, staging_dir, preview_dir, row
                 staged_path=staged_path)
 
 
+def _http_head_status(url, timeout=10):
+    """Final HTTP status of a HEAD (redirects followed) via curl subprocess.
+    Returns int status, or 0 on transport error."""
+    import subprocess
+    cmd = ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-I", "-L",
+           "--max-time", str(int(timeout)), url]
+    if os.environ.get("HF_TOKEN"):
+        cmd[2:2] = ["-H", f"Authorization: Bearer {os.environ['HF_TOKEN']}"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+        return int((r.stdout or "0").strip()[-3:])
+    except Exception:
+        return 0
+
+
+def _desc_url(desc):
+    return desc.get("url") or (
+        f"https://huggingface.co/datasets/{desc['repo_id']}/resolve/main/{desc['filename']}")
+
+
+def preflight(a, descs, final_out):
+    """Fast pre-flight gate (run_shard_driver start, BEFORE any ML weights):
+    (a) Drive mount + >=3GB free when --out is on /content/drive; (b) HF_TOKEN
+    present when any remote shard must be downloaded; (c) HTTP HEAD 200 for
+    the FIRST and LAST remote shard URLs (catches wrong-path specs in <3s of
+    network time instead of mid-run); (d) index.json resume integrity
+    (parses, done_idx/parquet_rows well-typed). Any failure raises SystemExit
+    with a PREFLIGHT FAIL message. Returns a small report dict."""
+    final_out = str(final_out)
+    if final_out.startswith("/content/drive"):
+        probe = final_out
+        while not os.path.exists(probe) and os.path.dirname(probe) != probe:
+            probe = os.path.dirname(probe)
+        if not os.path.exists(probe):
+            raise SystemExit("PREFLIGHT FAIL: Drive mount not found at /content/drive — run colab drivemount first")
+        import shutil
+        free_gb = shutil.disk_usage(probe).free / 1e9
+        if free_gb < 3.0:
+            raise SystemExit(f"PREFLIGHT FAIL: only {free_gb:.2f}GB free at {final_out} (<3GB) — free space or change --out")
+        print(f"PREFLIGHT drive ok: {free_gb:.1f}GB free", flush=True)
+    remote = [d for d in (descs or []) if not d.get("local_path")]
+    if remote:
+        if not os.environ.get("HF_TOKEN"):
+            raise SystemExit("PREFLIGHT FAIL: HF_TOKEN missing in worker env — launch via "
+                             "training/launch_fit.sh (reads ~/.config/colab-cli/hf_token) "
+                             "or export HF_TOKEN before starting python")
+        for label, d in (("first", remote[0]), ("last", remote[-1])):
+            url = _desc_url(d)
+            status = _http_head_status(url)
+            if status != 200:
+                raise SystemExit(f"PREFLIGHT FAIL: {label} shard unreachable (HTTP {status}): {url}")
+        print(f"PREFLIGHT HF ok: token present, first/last shard URLs reachable ({len(remote)} remote shards)", flush=True)
+    idx_file = os.path.join(final_out, "index.json")
+    report = {"records": 0, "parquet_rows": {}}
+    if os.path.exists(idx_file):
+        try:
+            index = json.load(open(idx_file))
+        except Exception as exc:
+            raise SystemExit(f"PREFLIGHT FAIL: corrupt index.json ({type(exc).__name__}: {exc}) — inspect {idx_file}")
+        done_idx = index.get("done_idx") or []
+        if not all(isinstance(i, int) for i in done_idx):
+            raise SystemExit("PREFLIGHT FAIL: index.json done_idx is not a list of ints")
+        prow = index.get("parquet_rows") or {}
+        if not all(str(k).isdigit() and isinstance(v, int) for k, v in prow.items()):
+            raise SystemExit("PREFLIGHT FAIL: index.json parquet_rows malformed (expected {pos: rows})")
+        report = {"records": len(done_idx), "parquet_rows": prow}
+    print(f"PREFLIGHT resume ok: records={report['records']} parquet_rows={report['parquet_rows']}", flush=True)
+    print("PREFLIGHT PASS", flush=True)
+    return report
+
+
+def _telemetry_line(shard_id, records, seconds, tmp_dirs=()):
+    """One structured telemetry line per shard:
+    shard=<id> records=<n> s/photo=<x> VmRSS_GB=<x> arrow_MB=<x> vram_GB=<x> tmp_GB=<x>"""
+    try:
+        vm = next(l.split()[1] for l in open("/proc/self/status") if l.startswith("VmRSS"))
+        vm_txt = f"{int(vm) / 1e9:.2f}"
+    except Exception:
+        vm_txt = "?"
+    try:
+        import pyarrow as pa
+        arrow_txt = f"{pa.default_memory_pool().bytes_allocated() / 1e6:.0f}"
+    except Exception:
+        arrow_txt = "?"
+    vram_txt = "0.00"
+    if _HAVE_TORCH and torch.cuda.is_available():
+        try:
+            vram_txt = f"{torch.cuda.memory_reserved() / 1e9:.2f}"
+        except Exception:
+            pass
+    tmp_bytes = 0
+    for d in tmp_dirs:
+        for root, _dirs, files in os.walk(str(d)):
+            for fn in files:
+                try:
+                    tmp_bytes += os.path.getsize(os.path.join(root, fn))
+                except OSError:
+                    pass
+    line = (f"TELEMETRY shard={shard_id} records={records} "
+            f"s/photo={seconds / max(int(records), 1):.2f} VmRSS_GB={vm_txt} "
+            f"arrow_MB={arrow_txt} vram_GB={vram_txt} tmp_GB={tmp_bytes / 1e9:.2f}")
+    print(line, flush=True)
+    return line
+
+
 def run_shard_driver(a, descs, staging_dir):
     """Shard-prefetch driver: up to ``--prefetch_shards`` (default 1;
     downloads run ~4x faster than fitting) upcoming parquets download to
@@ -1175,6 +1304,8 @@ def run_shard_driver(a, descs, staging_dir):
     are discarded + deleted."""
     from training.preview_store import commit_staged_shard, record_parquet_rows
     final_out, staging_dir = str(a.out), str(staging_dir)
+    if not getattr(a, "skip_preflight", False):
+        preflight(a, descs, final_out)
     drive_mode = os.path.abspath(staging_dir) != os.path.abspath(final_out)
     preview_dir = os.path.join(staging_dir, "previews")
     os.makedirs(preview_dir, exist_ok=True)
@@ -1246,6 +1377,7 @@ def run_shard_driver(a, descs, staging_dir):
             path = fut.result()
             _ensure_ahead(pos + 1, row_start + int(rows_known(pos, desc))
                           if rows_known(pos, desc) else None)
+            shard_t0 = time.time()
             res = process_parquet_file(path, pos, a, done, staging_dir, preview_dir, row_start)
             done |= res["idxs"]
             if res["complete"] and res["shortcut"]:
@@ -1270,7 +1402,9 @@ def run_shard_driver(a, descs, staging_dir):
                     except OSError:
                         pass
             _memory_hygiene()
-            _rss_line(f"after parquet {pos}")
+            _telemetry_line(pos, res["rows"] if res["shortcut"] else len(res["idxs"]),
+                            time.time() - shard_t0,
+                            tmp_dirs=[getattr(a, "tmp_parquet_dir", "/tmp/vyse_parquet"), staging_dir])
             row_start += res["rows"]
             pos += 1
             if not res["complete"]:
@@ -1539,6 +1673,8 @@ if __name__ == "__main__":
                     help="parquet shards to download ahead of the GPU (default 1: downloads run ~4x faster than fitting; 2 workers at >=2, peak /tmp <~7GB)")
     ap.add_argument("--keep-parquet", dest="delete_downloaded_parquet", action="store_false",
                     help="do not delete downloaded parquets from /tmp after commit (default: delete; local --parquet_path files are never deleted)")
+    ap.add_argument("--no-preflight", dest="skip_preflight", action="store_true",
+                    help="skip startup preflight (Drive space / HF_TOKEN / shard HEAD / index integrity)")
     ap.add_argument("--no-compact", dest="compact_on_start", action="store_false",
                     help="skip startup compaction/indexing of existing --out shards")
     ap.add_argument("--eye_batch_size", type=int, default=16,
