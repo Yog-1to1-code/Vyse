@@ -1260,7 +1260,7 @@ def _telemetry_line(shard_id, records, seconds, tmp_dirs=()):
     shard=<id> records=<n> s/photo=<x> VmRSS_GB=<x> arrow_MB=<x> vram_GB=<x> tmp_GB=<x>"""
     try:
         vm = next(l.split()[1] for l in open("/proc/self/status") if l.startswith("VmRSS"))
-        vm_txt = f"{int(vm) / 1e9:.2f}"
+        vm_txt = f"{int(vm) / 1e6:.2f}"   # VmRSS is in kB
     except Exception:
         vm_txt = "?"
     try:
