@@ -26,6 +26,12 @@ from concurrent.futures import ThreadPoolExecutor
 # command/notebook sets MALLOC_ARENA_MAX=2 — this keeps child processes
 # (curl prefetcher) consistent too.
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+# Xet in-process download buffers must never live in the fit worker's RSS
+# (subprocess-curl downloads below are primary; XET off for the hub fallback).
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+# Arrow: system-malloc pool so release_unused() actually returns pages to
+# the OS instead of the pool hoarding them (must precede pyarrow import).
+os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
 import numpy as np
 try:
     import torch
@@ -589,18 +595,25 @@ def parquet_row_count(path):
     """Row count from the parquet footer only (no row bytes read) — lets a
     restarted run skip fully-done shards without touching their payload."""
     import pyarrow.parquet as pq
-    return pq.ParquetFile(str(path)).metadata.num_rows
+    return pq.ParquetFile(str(path), memory_map=False).metadata.num_rows
 
 
 def iter_parquet_rows(path, in_col, tgt_col, batch_size=4):
-    """Yield (key, in_bytes, tgt_bytes) per row of ONE parquet file.
-    Small batches: each row carries ~35MB of image bytes."""
+    """Yield (key, in_bytes, tgt_bytes) per row of ONE parquet file, streamed
+    via iter_batches (never a materialized whole-shard table). Small batches:
+    each row carries ~35MB of image bytes. Arrow pool pages are released
+    back to the OS after every batch."""
+    import pyarrow as pa
     import pyarrow.parquet as pq
-    pf = pq.ParquetFile(str(path))
+    pf = pq.ParquetFile(str(path), memory_map=False)
     for batch in pf.iter_batches(batch_size=batch_size):
         for ex in batch.to_pylist():
             yield (str(ex.get("id", ex.get("filename", ""))),
                    ex[in_col]["bytes"], ex[tgt_col]["bytes"])
+        try:
+            pa.default_memory_pool().release_unused()
+        except Exception:
+            pass
 
 
 def parquet_file_stream(path, a, global_start=0, start_idx_global=0):
@@ -941,12 +954,33 @@ def _malloc_trim():
         pass
 
 
+def _rss_line(tag="boundary"):
+    """VmRSS + Arrow pool bytes for the fit log (run_05b spike telemetry:
+    separates Arrow retention from everything else at shard boundaries)."""
+    try:
+        vm = next(l.split()[1] for l in open("/proc/self/status") if l.startswith("VmRSS"))
+        vm_txt = f"{int(vm) / 1e6:.2f}GB"
+    except Exception:
+        vm_txt = "?"
+    try:
+        import pyarrow as pa
+        pool_txt = f"arrow_pool={pa.default_memory_pool().bytes_allocated() / 1e6:.0f}MB"
+    except Exception:
+        pool_txt = "arrow_pool=n/a"
+    print(f"RSS {tag}: VmRSS {vm_txt} {pool_txt}", flush=True)
+
+
 def _memory_hygiene():
-    """Per-parquet-shard hygiene: gc + malloc_trim + CUDA cache release.
-    Called at every shard boundary (and on OOM-split retries) so peak RSS
-    from shard N can never compound into shard N+1."""
+    """Per-parquet-shard hygiene: gc + malloc_trim + Arrow pool release +
+    CUDA cache release. Called at every shard boundary (and on OOM-split
+    retries) so peak RSS from shard N can never compound into shard N+1."""
     gc.collect()
     _malloc_trim()
+    try:
+        import pyarrow as pa
+        pa.default_memory_pool().release_unused()
+    except Exception:
+        pass
     if _HAVE_TORCH and torch.cuda.is_available():
         try:
             torch.cuda.empty_cache()
@@ -1025,12 +1059,12 @@ def shard_descriptors(a):
 
 
 def download_shard_descriptor(desc, dest_dir):
-    """Download ONE parquet shard to local disk (never Drive). Uses
-    hf_hub_download when a repo_id+filename descriptor is given and
-    huggingface_hub is installed (honouring HF_HUB_ENABLE_HF_TRANSFER=1
-    when hf_transfer is present); otherwise resumable curl (-C -) to a
-    .part file, atomically renamed on completion. HF_TOKEN env is sent
-    as a bearer header when present. Returns the local Path."""
+    """Download ONE parquet shard to local disk (never Drive) in a SUBPROCESS
+    (curl, resumable -C - to a .part file, atomic rename): download buffers
+    then never live in the fit worker's RSS (run_05b RSS-spike isolation —
+    in-process Xet/hub downloads during fitting are a prime suspect).
+    hf_hub_download (Xet disabled) is the fallback if curl is unavailable.
+    HF_TOKEN env is sent as a bearer header when present."""
     import subprocess
     if desc.get("local_path"):
         return desc["local_path"]
@@ -1040,27 +1074,26 @@ def download_shard_descriptor(desc, dest_dir):
     os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     if os.path.exists(dest) and os.path.getsize(dest) > 0:
         return dest
-    if desc.get("repo_id") and desc.get("filename"):
-        try:
-            import hf_transfer  # noqa: F401  (optional accelerator; enabling is via env)
-            os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
-        except Exception:
-            pass
-        try:
-            from huggingface_hub import hf_hub_download
-            return hf_hub_download(desc["repo_id"], desc["filename"], repo_type="dataset",
-                                   local_dir=dest_dir, token=os.environ.get("HF_TOKEN") or None)
-        except Exception:
-            pass  # fall through to curl (url built below)
     url = desc.get("url") or (
         f"https://huggingface.co/datasets/{desc['repo_id']}/resolve/main/{desc['filename']}")
     part = dest + ".part"
     cmd = ["curl", "-L", "--fail", "-C", "-", "-o", part, url]
     if os.environ.get("HF_TOKEN"):
         cmd[2:2] = ["-H", f"Authorization: Bearer {os.environ['HF_TOKEN']}"]
-    subprocess.run(cmd, check=True)
-    os.replace(part, dest)
-    return dest
+    try:
+        subprocess.run(cmd, check=True, capture_output=True)
+        os.replace(part, dest)
+        return dest
+    except Exception:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+    # Fallback: hub download with Xet off (buffers stay bounded/accounted).
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    from huggingface_hub import hf_hub_download
+    return hf_hub_download(desc["repo_id"], desc["filename"], repo_type="dataset",
+                           local_dir=dest_dir, token=os.environ.get("HF_TOKEN") or None)
 
 
 def process_parquet_file(path, shard_pos, a, done, staging_dir, preview_dir, row_start):
@@ -1128,15 +1161,15 @@ def process_parquet_file(path, shard_pos, a, done, staging_dir, preview_dir, row
 
 
 def run_shard_driver(a, descs, staging_dir):
-    """Parallel-prefetch shard driver: up to ``--prefetch_shards`` (default 2)
-    upcoming parquets download concurrently to /tmp/vyse_parquet/ (2 download
-    workers; hf_transfer curl-style multi-connection per shard when
-    installed) while the GPU fits the current shard from /tmp/vyse_out
-    staging; on completion exactly 2 files (jsonl + previews tar) are
-    atomically copied to Drive and the parquet is deleted from /tmp.
-    Bounded ahead-queue: at most ``prefetch_shards`` downloaded-but-unprocessed
-    parquets exist, so peak /tmp stays < ~7GB (current + 2 ahead x ~2GB);
-    Drive holds 0 raw parquets. Fully-done shards are skipped without
+    """Shard-prefetch driver: up to ``--prefetch_shards`` (default 1;
+    downloads run ~4x faster than fitting) upcoming parquets download to
+    /tmp/vyse_parquet/ in subprocesses (curl; buffers never enter worker
+    RSS) while the GPU fits the current shard from /tmp/vyse_out staging;
+    on completion exactly 2 files (jsonl + previews tar) are atomically
+    copied to Drive and the parquet is deleted from /tmp. Bounded
+    ahead-queue: at most ``prefetch_shards`` downloaded-but-unprocessed
+    parquets exist (peak /tmp < ~7GB even at 2); Drive holds 0 raw
+    parquets. Fully-done shards are skipped without
     download when their row count is known (index.json parquet_rows /
     manifest / --row_counts), and speculatively prefetched skippable shards
     are discarded + deleted."""
@@ -1164,9 +1197,9 @@ def run_shard_driver(a, descs, staging_dir):
         r = rows_known(pos, desc)
         return r is not None and all(i in done for i in range(start, start + int(r)))
 
-    prefetch_k = max(0, int(getattr(a, "prefetch_shards", 2) or 0))
+    prefetch_k = max(0, int(getattr(a, "prefetch_shards", 1) or 0))
     row_start, pos = 0, 0
-    dl_ex = ThreadPoolExecutor(2)   # parallel downloads (hf_transfer per shard)
+    dl_ex = ThreadPoolExecutor(2 if prefetch_k >= 2 else 1)   # subprocess-curl downloads per shard
     futures: dict = {}              # pos -> Future, bounded by prefetch_k ahead
     t0 = time.time()
 
@@ -1237,6 +1270,7 @@ def run_shard_driver(a, descs, staging_dir):
                     except OSError:
                         pass
             _memory_hygiene()
+            _rss_line(f"after parquet {pos}")
             row_start += res["rows"]
             pos += 1
             if not res["complete"]:
@@ -1501,8 +1535,8 @@ if __name__ == "__main__":
                     help="shorthand: first N shards of c/train-000xx-of-00044")
     ap.add_argument("--row_counts", default="",
                     help="comma-separated parquet row counts aligned with the shard list (enables download-free skip of done shards)")
-    ap.add_argument("--prefetch_shards", type=int, default=2,
-                    help="parquet shards to download ahead of the GPU (2 workers, bounded queue; peak /tmp <~7GB at 2)")
+    ap.add_argument("--prefetch_shards", type=int, default=1,
+                    help="parquet shards to download ahead of the GPU (default 1: downloads run ~4x faster than fitting; 2 workers at >=2, peak /tmp <~7GB)")
     ap.add_argument("--keep-parquet", dest="delete_downloaded_parquet", action="store_false",
                     help="do not delete downloaded parquets from /tmp after commit (default: delete; local --parquet_path files are never deleted)")
     ap.add_argument("--no-compact", dest="compact_on_start", action="store_false",

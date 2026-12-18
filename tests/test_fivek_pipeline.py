@@ -224,7 +224,9 @@ def test_shard_driver_prefetches_ahead(tmp_path, monkeypatch):
     index = json.loads((tmp_path / "data" / "index.json").read_text())
     assert index["parquet_rows"] == {str(i): 2 for i in range(4)}
     main_src = (ROOT / "training" / "fit_fivek_v2.py").read_text()
-    assert '"--prefetch_shards", type=int, default=2' in main_src
+    assert '"--prefetch_shards", type=int, default=1' in main_src
+    assert 'HF_HUB_DISABLE_XET' in main_src and 'ARROW_DEFAULT_MEMORY_POOL' in main_src
+    assert 'release_unused' in main_src
 
 
 # ---------------------------------------------------------------- notebook launch env
