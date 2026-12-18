@@ -44,7 +44,7 @@ class FakeTokenizer:
 
     def _ids(self, text):
         ids = []
-        for tok in re.findall(r"<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|\S+|\s+", text):
+        for tok in re.findall(r"<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>|[^\s<]+|<[^>]*>|\s+", text):
             if tok not in self.vocab:
                 self.vocab[tok] = len(self.vocab) + 2
             ids.append(self.vocab[tok])
