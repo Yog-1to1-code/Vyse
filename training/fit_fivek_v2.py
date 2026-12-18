@@ -985,7 +985,7 @@ def parse_fivek_spec(spec, repo="logasja/mit-adobe-fivek"):
         start, total = int(start_s), int(total_s)
         for i in range(start, total):
             fn = f"{prefix}-{i:05d}-of-{total:05d}.parquet"
-            descs.append({"filename": fn,
+            descs.append({"filename": f"{config}/{fn}",   # full repo path (hf_hub_download needs it; bare fn 404s)
                           "url": f"https://huggingface.co/datasets/{repo}/resolve/main/{config}/{fn}",
                           "repo_id": repo})
     return descs
@@ -1035,9 +1035,9 @@ def download_shard_descriptor(desc, dest_dir):
     if desc.get("local_path"):
         return desc["local_path"]
     dest_dir = str(dest_dir)
-    os.makedirs(dest_dir, exist_ok=True)
     filename = desc.get("filename") or os.path.basename(desc.get("url", "shard.parquet"))
     dest = os.path.join(dest_dir, filename)
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     if os.path.exists(dest) and os.path.getsize(dest) > 0:
         return dest
     if desc.get("repo_id") and desc.get("filename"):
@@ -1050,8 +1050,8 @@ def download_shard_descriptor(desc, dest_dir):
             from huggingface_hub import hf_hub_download
             return hf_hub_download(desc["repo_id"], desc["filename"], repo_type="dataset",
                                    local_dir=dest_dir, token=os.environ.get("HF_TOKEN") or None)
-        except ImportError:
-            pass  # fall through to curl
+        except Exception:
+            pass  # fall through to curl (url built below)
     url = desc.get("url") or (
         f"https://huggingface.co/datasets/{desc['repo_id']}/resolve/main/{desc['filename']}")
     part = dest + ".part"

@@ -160,9 +160,9 @@ def test_early_stop_and_batch_defaults():
 def test_fivek_spec_and_descriptors():
     descs = fit.parse_fivek_spec("c/train:0:3,c/test:0:2")
     assert [d["filename"] for d in descs] == [
-        "train-00000-of-00003.parquet", "train-00001-of-00003.parquet",
-        "train-00002-of-00003.parquet", "test-00000-of-00002.parquet",
-        "test-00001-of-00002.parquet"]
+        "c/train-00000-of-00003.parquet", "c/train-00001-of-00003.parquet",
+        "c/train-00002-of-00003.parquet", "c/test-00000-of-00002.parquet",
+        "c/test-00001-of-00002.parquet"]
     assert descs[0]["url"].endswith("/c/train-00000-of-00003.parquet")
     a = argparse.Namespace(shard_manifest=None, shard_url=["https://x/y/p.parquet,https://x/q.parquet"],
                            fivek_spec="", fivek_c_train=0, hf_repo="r",
