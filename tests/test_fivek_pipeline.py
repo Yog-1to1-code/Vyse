@@ -147,8 +147,9 @@ def test_decode_thumbnail_before_icc_and_float():
 
 # ---------------------------------------------------------------- early stop + batch defaults
 def test_early_stop_and_batch_defaults():
-    assert inspect.signature(fit.run_stage).parameters["early_stop_tol"].default == 0.015
-    assert inspect.signature(fit.fit_batch).parameters["early_stop_tol"].default == 0.015
+    assert inspect.signature(fit.run_stage).parameters["early_stop_tol"].default == 0.001
+    assert inspect.signature(fit.run_stage).parameters["min_steps"].default == 30
+    assert inspect.signature(fit.fit_batch).parameters["early_stop_tol"].default == 0.001
     help_txt = fit.__dict__  # CLI defaults checked via parser source below
     main_src = (ROOT / "training" / "fit_fivek_v2.py").read_text()
     assert '"--batch", type=int, default=64' in main_src

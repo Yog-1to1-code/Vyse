@@ -233,18 +233,22 @@ def mean_de(inp, tgt_ok, ph, vig_r):
     return de(render(inp, ph, vig_r), tgt_ok).mean((1, 2))
 
 
-EARLY_STOP_TOL = 0.015   # mean-dE improvement over one check window (dE x100)
+EARLY_STOP_TOL = 0.001   # mean-dE improvement over one check window (dE x100)
 EARLY_STOP_EVERY = 10    # steps between convergence checks
+EARLY_STOP_MIN = 30      # never stop before this many steps (LR still high)
 
 
 def run_stage(inp, tgt_ok, vig_r, raw, alive, active, steps, lr,
-              early_stop_tol=EARLY_STOP_TOL, check_every=EARLY_STOP_EVERY):
+              early_stop_tol=EARLY_STOP_TOL, check_every=EARLY_STOP_EVERY,
+              min_steps=EARLY_STOP_MIN):
     """Adam stage with convergence early-stop: every ``check_every`` steps,
     if mean dE improved by < ``early_stop_tol`` since the previous check the
     stage stops instead of burning the full step budget (the old blind
     390-step schedule dominated wall time at B=8; at B=64 a converged stage
-    wastes 64-image renders). First check only records the baseline, so a
-    stage always runs >= 2*check_every steps."""
+    wastes 64-image renders). First check only records the baseline and no
+    stage stops before ``min_steps`` steps. Tolerance is deliberately tight
+    (0.001 dE/10 steps): the looser 0.015 setting failed the selftest gate
+    (fitted dE 0.79 > 0.55, grade ops pruned away) on T4, run_05b."""
     ps = [raw[k].requires_grad_(True) for k in active]
     opt = torch.optim.Adam(ps, lr=lr)
     prev_de = None
@@ -261,7 +265,7 @@ def run_stage(inp, tgt_ok, vig_r, raw, alive, active, steps, lr,
                 raw[k].copy_(torch.max(torch.min(raw[k], torch.as_tensor(HIB[k], device=DEV)), torch.as_tensor(LOB[k], device=DEV)))
         if check_every and (t + 1) % check_every == 0:
             cur_de = float(e.detach().mean())
-            if prev_de is not None and (prev_de - cur_de) < early_stop_tol:
+            if prev_de is not None and (t + 1) >= min_steps and (prev_de - cur_de) < early_stop_tol:
                 break
             prev_de = cur_de
     for p in ps:
@@ -1431,7 +1435,7 @@ if __name__ == "__main__":
     ap.add_argument("--eye_batch_size", type=int, default=16,
                     help="SegFormer/Depth sub-batch for batched Photo-IR on CUDA fp16")
     ap.add_argument("--early_stop_tol", type=float, default=EARLY_STOP_TOL,
-                    help="stop an Adam stage when mean dE improves < tol over 10 steps (default 0.015)")
+                    help="stop an Adam stage when mean dE improves < tol over 10 steps (default 0.001, min 30 steps)")
     ap.add_argument("--test_from", type=int, default=4500); ap.add_argument("--min_corr", type=float, default=.6)
     ap.add_argument("--min_explained", type=float, default=.35)
     ap.add_argument("--profile", choices=["base", "vision"], default="base",
