@@ -525,12 +525,12 @@ def make_telemetry_callback(out_dir):
             eta_min = ((total - step) * s_per_step / 60.0) if total > step and s_per_step > 0 else -1.0
             epoch = float(getattr(state, "epoch", 0.0) or 0.0)
             print(f"TELEMETRY step={step} epoch={epoch:.3f} loss={float(loss or 0.0):.4f} "
-                  f"lr={float(logs.get('lr', 0.0)):.2e} grad_norm={float(grad_norm or 0.0):.3f} "
+                  f"lr={float(logs.get('lr', logs.get('learning_rate', 0.0)) or 0.0):.2e} grad_norm={float(grad_norm or 0.0):.3f} "
                   f"vram_GB={(vram_gb or 0.0):.2f} VmRSS_GB={(vmrss or 0.0):.2f} "
                   f"s/step={s_per_step:.2f} eta_min={eta_min:.1f}", flush=True)
             with open(out / "metrics.jsonl", "a") as fh:
                 fh.write(json.dumps({"step": step, "epoch": epoch, "loss": loss,
-                                     "lr": logs.get("lr"), "grad_norm": grad_norm,
+                                     "lr": logs.get("lr", logs.get("learning_rate")), "grad_norm": grad_norm,
                                      "vram_GB": vram_gb, "VmRSS_GB": vmrss,
                                      "s_per_step": s_per_step, "eta_min": eta_min}) + "\n")
 
