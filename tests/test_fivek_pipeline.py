@@ -339,7 +339,7 @@ def test_fivek_full_spec_first_last():
 # ---------------------------------------------------------------- scanner streaming (run_05c RSS root cause)
 def test_parquet_rows_use_streaming_scanner_not_iter_batches():
     src = inspect.getsource(fit.iter_parquet_rows)
-    assert "scanner" in src and "iter_batches" not in src
+    assert "scanner.to_reader" in src and ".iter_batches(" not in src
     assert "use_threads=False" in src
 
 
