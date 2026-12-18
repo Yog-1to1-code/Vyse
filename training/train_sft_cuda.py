@@ -136,7 +136,9 @@ def chat_template_kwargs(tokenizer) -> dict:
 def _as_id_list(ids) -> list[int]:
     """Normalize apply_chat_template returns across transformers versions:
     plain list, BatchEncoding {'input_ids': [...]}, batched [[...]], tensor."""
-    if isinstance(ids, dict):
+    if hasattr(ids, "input_ids"):  # transformers BatchEncoding (Mapping, not dict)
+        ids = ids.input_ids
+    elif isinstance(ids, dict):
         ids = ids.get("input_ids", [])
     if hasattr(ids, "tolist"):
         ids = ids.tolist()

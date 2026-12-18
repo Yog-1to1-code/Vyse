@@ -249,6 +249,9 @@ def test_as_id_list_all_return_shapes():
     assert _as_id_list({"input_ids": [4, 5]}) == [4, 5]          # transformers 5.x BatchEncoding
     assert _as_id_list([[6, 7]]) == [6, 7]                        # batched
     assert _as_id_list({"input_ids": [[8, 9]]}) == [8, 9]
+    class _BE:  # transformers 5.x BatchEncoding: Mapping w/ .input_ids, not a dict
+        input_ids = [10, 11]
+    assert _as_id_list(_BE()) == [10, 11]
 
 
 def test_build_example_with_batchencoding_tokenizer():
