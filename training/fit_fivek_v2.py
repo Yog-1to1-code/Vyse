@@ -761,14 +761,20 @@ def _decode_levels(body, max_def, count):
     return levels, 4 + ln
 
 
-def _decompress_page(data, codec):
+def _decompress_page(data, codec, decompressed_size=None):
     if codec in ("UNCOMPRESSED", "", None):
         return data
     import pyarrow as pa
     name = {"SNAPPY": "snappy", "GZIP": "gzip", "ZSTD": "zstd", "BROTLI": "brotli"}.get(codec)
     if name is None:
         raise _UnsupportedLayout(f"compression {codec}")
-    return pa.Codec(name).decompress(data)
+    codec_obj = pa.Codec(name)
+    if decompressed_size:
+        try:
+            return codec_obj.decompress(data, decompressed_size=decompressed_size)
+        except Exception:
+            pass
+    return codec_obj.decompress(data)
 
 
 class _BoundedColumnValues:
@@ -856,7 +862,8 @@ class _BoundedColumnValues:
             raise
         except Exception as exc:
             raise _UnsupportedLayout(f"page header parse: {exc}") from exc
-        body = _decompress_page(raw, g["meta"].compression)
+        body = _decompress_page(raw, g["meta"].compression,
+                                decompressed_size=hdr.get(2) or None)
         del raw
         return hdr, body
 
