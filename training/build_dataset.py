@@ -6,7 +6,9 @@ Input : --root with images + .xmp sidecars (training/parse_fivek.py logic),
 Output: JSONL, one record per photo:
   {image, intent, edit_ops,
    messages: [system=Read Guide, user="Intent: …\\n\\n<Photo-IR v2>", assistant="<vision>…<critique>…<edit_ops>…"],
-   prompt, completion}   # text fields for TRL completion_only_loss trainers
+   prompt, completion}   # legacy text fields (raw concat) — SFT training tokenizes
+                          # `messages` via the Qwen chat template (completion-only
+                          # masking in train_sft_cuda.build_example); do not train on these
 50/50 [AUTO] intent dropout is seeded (--seed) via parse_fivek.build_dataset.
 Without teacher traces a *templated* grounded trace is synthesised from the
 ops/telemetry (marked source="template") so the pipeline runs end-to-end;

@@ -41,6 +41,15 @@ def generate(photo_ir: str, intent: str = "[AUTO]", *, backend: str = "auto",
     return parse_mind_response(text)
 
 
+def chat_template_kwargs(tok) -> dict:
+    """enable_thinking=False — ONLY when the tokenizer's chat template exposes
+    that variable (Qwen3 thinking templates); 2507-instruct has no <think>
+    block and must not receive it. Shared with training so train/inference
+    rendering can never diverge."""
+    tmpl = getattr(tok, "chat_template", "") or ""
+    return {"enable_thinking": False} if "enable_thinking" in tmpl else {}
+
+
 def generate_peft(photo_ir: str, intent: str = "[AUTO]", *, adapter_path: str,
                   base_model: str = MODEL_ID, max_tokens: int = 1024) -> EditPlan:
     """Load a trained HF PEFT LoRA adapter (from Colab/Kaggle) and generate a plan."""
@@ -53,11 +62,22 @@ def _run_peft(messages, adapter_path, base_model, max_tokens) -> str:
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(base_model)
-    dtype = torch.float16 if torch.backends.mps.is_available() else torch.float32
-    device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.backends.mps.is_available():
+        dtype, device = torch.float16, "mps"
+    elif torch.cuda.is_available():
+        major = torch.cuda.get_device_capability(0)[0]
+        dtype = torch.bfloat16 if major >= 8 else torch.float16  # T4 (sm7.5): no native bf16
+        device = "cuda"
+    else:
+        dtype, device = torch.float32, "cpu"
     base = AutoModelForCausalLM.from_pretrained(base_model, torch_dtype=dtype)
     model = PeftModel.from_pretrained(base, adapter_path).to(device).eval()
-    ids = tok.apply_chat_template(messages, return_tensors="pt", add_generation_prompt=True).to(device)
+    try:
+        ids = tok.apply_chat_template(messages, return_tensors="pt", add_generation_prompt=True,
+                                      **chat_template_kwargs(tok)).to(device)
+    except TypeError:
+        ids = tok.apply_chat_template(messages, return_tensors="pt",
+                                      add_generation_prompt=True).to(device)
     with torch.no_grad():
         out = model.generate(ids, max_new_tokens=max_tokens, do_sample=True, temperature=0.2,
                              pad_token_id=tok.eos_token_id)
@@ -78,7 +98,13 @@ def _run_backend(messages, backend, adapter_path, max_tokens) -> str:
             from mlx_lm import load, generate as mlx_generate
 
             tok_model, model = load(MODEL_ID, adapter_path=adapter_path) if adapter_path else load(MODEL_ID)
-            prompt = tok_model.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            try:
+                prompt = tok_model.apply_chat_template(messages, tokenize=False,
+                                                       add_generation_prompt=True,
+                                                       **chat_template_kwargs(tok_model))
+            except TypeError:
+                prompt = tok_model.apply_chat_template(messages, tokenize=False,
+                                                       add_generation_prompt=True)
             return mlx_generate(model, tok_model, prompt=prompt, max_tokens=max_tokens)
         except Exception as exc:
             errors.append(f"mlx-lm: {exc}")
@@ -103,4 +129,5 @@ def _run_backend(messages, backend, adapter_path, max_tokens) -> str:
     )
 
 
-__all__ = ["MODEL_ID", "read_guide", "build_prompt", "generate", "generate_peft"]
+__all__ = ["MODEL_ID", "read_guide", "build_prompt", "chat_template_kwargs",
+           "generate", "generate_peft"]

@@ -41,10 +41,14 @@ One Drive workspace root per run: `/content/drive/MyDrive/vyse_runs/<run_name>/`
 3. **Build SFT data** — `build_dataset.py`: chat JSONL
    (`messages=[system=Read Guide, user=Intent+Photo-IR v2, assistant=<vision>/<critique>/<edit_ops>]`
    plus `prompt`/`completion` text fields), train/val split.
-4. **SFT** — `train_sft_cuda.py`: transformers+peft+bitsandbytes NF4 QLoRA via
-   TRL `SFTTrainer`, bf16/fp16 auto-detect (`torch.cuda.is_bf16_supported()`),
-   gradient checkpointing, `paged_adamw_8bit`, `completion_only_loss=True`.
-   `--smoke-test` validates collation on CPU with no GPU/downloads/deps.
+4. **SFT** — `training/launch_sft.sh` → `train_sft_cuda.py`: NF4 QLoRA
+   (double-quant) + plain `Trainer`; precision by CUDA capability
+   (sm<8 ⇒ fp16/bf16=False, SDPA attention, explicit LoRA target modules),
+   gradient checkpointing (`use_reentrant=False`), `paged_adamw_8bit`,
+   eff. batch 16 (1×16), seq 3072 (no silent truncation). Tokenization uses
+   the messages chat template (shared with `vyse_mind.inference`) with
+   completion-only masking. `--smoke-test` (CPU, no deps) and
+   `--preflight-only` (tokenizer only, fail-fast gate) validate before weights.
 5. **GRPO** — `train_grpo_cuda.py`: TRL `GRPOTrainer`, reward =
    `0.4·physics + 0.3·separation + 0.3·target-alignment − penalties`
    computed by rendering candidate plans through Vyse-Engine (512px preview)
