@@ -657,9 +657,13 @@ def train(args) -> None:
         from peft import get_peft_model
         model = get_peft_model(model, peft_cfg)
         peft_cfg = None
+    trainer_kw = {}
+    if peft_cfg is not None and "peft_config" in _inspect.signature(Trainer.__init__).parameters:
+        trainer_kw["peft_config"] = peft_cfg
     trainer = Trainer(model=model, args=targs, train_dataset=train_ds, eval_dataset=eval_ds,
-                      peft_config=peft_cfg, processing_class=tok,
-                      data_collator=lambda b: collate_fn(b, pad_id), callbacks=callbacks)
+                      processing_class=tok,
+                      data_collator=lambda b: collate_fn(b, pad_id), callbacks=callbacks,
+                      **trainer_kw)
     trainer.train(resume_from_checkpoint=resume["resume_from_checkpoint"] or False)
     trainer.save_model(args.out)
     tok.save_pretrained(args.out)
