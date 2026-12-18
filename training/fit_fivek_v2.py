@@ -200,15 +200,19 @@ if _HAVE_TORCH:
               bands=_T([5., .05, .01] * 8), grade=_T([.005] * 4), vig=_T([.1]))
 else:
     SC = LOB = HIB = QT = {k: None for k in DIMS}
-W2 = dict(ev=.01, wb=.1, tone=.1, sat=.1, bands=.3, grade=.3, vig=.3)           # L2 prior (raw units)
-W1 = dict(ev=0., wb=0., tone=.05, sat=.03, bands=.3, grade=.3, vig=.2)          # sparsity
+W2 = dict(ev=.01, wb=.1, tone=.06, sat=.06, bands=.3, grade=.2, vig=.08)          # L2 prior (raw units)
+W1 = dict(ev=0., wb=0., tone=.03, sat=.015, bands=.3, grade=.2, vig=.05)         # sparsity
 # (name, group, idx, min mean-dE cost to keep)
-PRUNE = [("vig", "vig", [0], .30), ("grade_hi", "grade", [2, 3], .25), ("grade_sh", "grade", [0, 1], .25),
-         ("bands", "bands", list(range(24)), .30), ("matte", "tone", [3], .15), ("shadows", "tone", [1], .20),
-         ("highlights", "tone", [2], .20), ("contrast", "tone", [0], .20), ("sat", "sat", [0], .20),
-         ("wb", "wb", [0, 1], .15), ("ev", "ev", [0], .10)]
+# Thresholds halved in run_05b: at the old values several dropped ops stack
+# their individual <thr costs into ~0.3-0.5 residual dE (selftest fitted
+# dE 0.79 vs gate 0.55) and vig was reg-shrunk (err 0.20). Prune still
+# removes noise-only ops (cost ~0), keeping false-positives at 0.
+PRUNE = [("vig", "vig", [0], .15), ("grade_hi", "grade", [2, 3], .12), ("grade_sh", "grade", [0, 1], .12),
+         ("bands", "bands", list(range(24)), .15), ("matte", "tone", [3], .08), ("shadows", "tone", [1], .10),
+         ("highlights", "tone", [2], .10), ("contrast", "tone", [0], .10), ("sat", "sat", [0], .10),
+         ("wb", "wb", [0, 1], .08), ("ev", "ev", [0], .05)]
 STAGES = [(["ev"], 40), (["ev", "wb"], 40), (["ev", "wb", "tone"], 60), (["ev", "wb", "tone", "sat", "bands"], 70),
-          (["ev", "wb", "tone", "sat", "bands", "grade"], 70), (list(DIMS), 60)]
+          (["ev", "wb", "tone", "sat", "bands", "grade"], 70), (list(DIMS), 80)]
 
 
 def phys(raw, alive):
@@ -312,7 +316,7 @@ def fit_batch(inp, tgt, early_stop_tol=EARLY_STOP_TOL):
         drop = (mean_de(inp, tgt_ok, phys(raw, a2), vig_r) - cur) < thr
         alive[key][:, idx] *= (~drop).float()[:, None]
         cur = mean_de(inp, tgt_ok, phys(raw, alive), vig_r)
-    run_stage(inp, tgt_ok, vig_r, raw, alive, list(DIMS), 50, lr=0.02, early_stop_tol=early_stop_tol)  # polish survivors
+    run_stage(inp, tgt_ok, vig_r, raw, alive, list(DIMS), 80, lr=0.02, early_stop_tol=early_stop_tol)  # polish survivors
     ph = phys(raw, alive)
     pre, q = mean_de(inp, tgt_ok, ph, vig_r), quantize(ph)
     post = mean_de(inp, tgt_ok, q, vig_r)
