@@ -205,7 +205,9 @@ class SFTTokenDataset:
 
 
 def collate_fn(batch, pad_id: int) -> dict:
-    """Right-pad a batch of tokenized examples; pads never train (label -100)."""
+    """Right-pad a batch of tokenized examples; pads never train (label -100).
+    Returns torch tensors when torch is available (transformers 5.x Trainer's
+    custom-collator path does not convert lists), else plain lists."""
     maxlen = max(len(b["input_ids"]) for b in batch)
     input_ids, labels, attn = [], [], []
     for b in batch:
@@ -213,7 +215,13 @@ def collate_fn(batch, pad_id: int) -> dict:
         input_ids.append(list(b["input_ids"]) + [pad_id] * (maxlen - n))
         labels.append(list(b["labels"]) + [-100] * (maxlen - n))
         attn.append([1] * n + [0] * (maxlen - n))
-    return {"input_ids": input_ids, "labels": labels, "attention_mask": attn}
+    try:
+        import torch
+        return {"input_ids": torch.tensor(input_ids, dtype=torch.long),
+                "labels": torch.tensor(labels, dtype=torch.long),
+                "attention_mask": torch.tensor(attn, dtype=torch.long)}
+    except Exception:
+        return {"input_ids": input_ids, "labels": labels, "attention_mask": attn}
 
 
 def telemetry_violations(*, loss=None, grad_norm=None, vmrss_gb=None, vram_gb=None,

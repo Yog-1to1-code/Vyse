@@ -106,8 +106,9 @@ def test_collate_pads_with_minus100_labels():
     ds = SFTTokenDataset([make_record(), make_record(ir="x")], FakeTokenizer())
     batch = collate_fn(ds.examples, pad_id=0)
     assert len(batch["input_ids"]) == 2
-    assert batch["attention_mask"][0].count(0) + batch["attention_mask"][1].count(0) >= 0
-    for ids, labs, attn in zip(batch["input_ids"], batch["labels"], batch["attention_mask"]):
+    def _rows(x):
+        return x.tolist() if hasattr(x, "tolist") else [list(r) for r in x]
+    for labs, attn in zip(_rows(batch["labels"]), _rows(batch["attention_mask"])):
         assert all(l == -100 for l, a in zip(labs, attn) if a == 0)
 
 
