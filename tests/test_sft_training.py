@@ -8,7 +8,7 @@ import pytest
 
 from training.train_sft_cuda import (
     ABORT_GRAD_NORM, ABORT_VMRSS_GB, MIN_FREE_GB, PreflightError,
-    SFTTokenDataset, adapt_training_kwargs, build_example, chat_template_kwargs, collate_check,
+    SFTTokenDataset, _as_id_list, adapt_training_kwargs, build_example, chat_template_kwargs, collate_check,
     collate_fn, full_token_audit, lora_config_dict, load_records, preflight, select_precision,
     select_records, telemetry_violations, training_kwargs,
 )
@@ -242,6 +242,22 @@ def test_adapt_training_kwargs_both_eras():
     legacy = adapt_training_kwargs(kw, {"greater_is_best", "evaluation_strategy"})
     assert legacy == {"greater_is_best": False, "evaluation_strategy": "steps", "x": 1}
     assert kw["greater_is_best"] is False  # input not mutated
+
+
+def test_as_id_list_all_return_shapes():
+    assert _as_id_list([1, 2, 3]) == [1, 2, 3]
+    assert _as_id_list({"input_ids": [4, 5]}) == [4, 5]          # transformers 5.x BatchEncoding
+    assert _as_id_list([[6, 7]]) == [6, 7]                        # batched
+    assert _as_id_list({"input_ids": [[8, 9]]}) == [8, 9]
+
+
+def test_build_example_with_batchencoding_tokenizer():
+    class DictTok(FakeTokenizer):
+        def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False, **kw):
+            return {"input_ids": super().apply_chat_template(
+                messages, tokenize=tokenize, add_generation_prompt=add_generation_prompt, **kw)}
+    ex = build_example(make_record(), DictTok())
+    assert ex["n_completion"] > 0
 
 
 def test_training_kwargs_precision_none_cpu():

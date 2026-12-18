@@ -133,6 +133,19 @@ def chat_template_kwargs(tokenizer) -> dict:
     return _shared(tokenizer)
 
 
+def _as_id_list(ids) -> list[int]:
+    """Normalize apply_chat_template returns across transformers versions:
+    plain list, BatchEncoding {'input_ids': [...]}, batched [[...]], tensor."""
+    if isinstance(ids, dict):
+        ids = ids.get("input_ids", [])
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    ids = list(ids)
+    if ids and isinstance(ids[0], (list, tuple)):
+        ids = list(ids[0])
+    return [int(x) for x in ids]
+
+
 def _render_ids(tokenizer, messages, add_generation_prompt: bool) -> list[int]:
     kw = chat_template_kwargs(tokenizer)
     try:
@@ -141,7 +154,7 @@ def _render_ids(tokenizer, messages, add_generation_prompt: bool) -> list[int]:
     except TypeError:
         ids = tokenizer.apply_chat_template(
             messages, tokenize=True, add_generation_prompt=add_generation_prompt)
-    return [int(x) for x in ids]
+    return _as_id_list(ids)
 
 
 def build_example(record: dict, tokenizer, max_len: int = MAX_LEN_DEFAULT) -> dict:
