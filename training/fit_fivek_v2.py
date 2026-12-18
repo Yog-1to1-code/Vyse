@@ -1049,13 +1049,18 @@ def process_parquet_file(path, shard_pos, a, done, staging_dir, preview_dir, row
 
 
 def run_shard_driver(a, descs, staging_dir):
-    """1-shard-at-a-time driver: shard N+1 downloads to /tmp/vyse_parquet/
-    on a 1-thread prefetcher while the GPU fits shard N from /tmp/vyse_out
+    """Parallel-prefetch shard driver: up to ``--prefetch_shards`` (default 2)
+    upcoming parquets download concurrently to /tmp/vyse_parquet/ (2 download
+    workers; hf_transfer curl-style multi-connection per shard when
+    installed) while the GPU fits the current shard from /tmp/vyse_out
     staging; on completion exactly 2 files (jsonl + previews tar) are
     atomically copied to Drive and the parquet is deleted from /tmp.
-    Peak /tmp stays < ~5GB (current + next shard); Drive holds 0 raw
-    parquets. Fully-done shards are skipped without download when their
-    row count is known (index.json parquet_rows / manifest / --row_counts)."""
+    Bounded ahead-queue: at most ``prefetch_shards`` downloaded-but-unprocessed
+    parquets exist, so peak /tmp stays < ~7GB (current + 2 ahead x ~2GB);
+    Drive holds 0 raw parquets. Fully-done shards are skipped without
+    download when their row count is known (index.json parquet_rows /
+    manifest / --row_counts), and speculatively prefetched skippable shards
+    are discarded + deleted."""
     from training.preview_store import commit_staged_shard, record_parquet_rows
     final_out, staging_dir = str(a.out), str(staging_dir)
     drive_mode = os.path.abspath(staging_dir) != os.path.abspath(final_out)
@@ -1080,33 +1085,55 @@ def run_shard_driver(a, descs, staging_dir):
         r = rows_known(pos, desc)
         return r is not None and all(i in done for i in range(start, start + int(r)))
 
+    prefetch_k = max(0, int(getattr(a, "prefetch_shards", 2) or 0))
     row_start, pos = 0, 0
-    dl_ex = ThreadPoolExecutor(1)
-    fut = None
+    dl_ex = ThreadPoolExecutor(2)   # parallel downloads (hf_transfer per shard)
+    futures: dict = {}              # pos -> Future, bounded by prefetch_k ahead
     t0 = time.time()
+
+    def _discard(p):
+        fut = futures.pop(p, None)
+        if fut is not None:
+            try:
+                os.remove(str(fut.result()))
+            except Exception:
+                pass
+
+    def _ensure_ahead(from_pos, start_at_from):
+        """Submit downloads for the next prefetch_k shards (bounded queue),
+        skipping only shards provably done when the row-count chain from
+        ``start_at_from`` is fully known."""
+        nxt_start, p = start_at_from, from_pos
+        submitted = 0
+        while p < len(descs) and submitted < prefetch_k:
+            if p in futures:
+                submitted += 1; p += 1
+                rk = rows_known(p - 1, descs[p - 1]) if nxt_start is not None else None
+                nxt_start = nxt_start + int(rk) if (nxt_start is not None and rk) else None
+                continue
+            if nxt_start is not None and skippable(p, descs[p], nxt_start):
+                rk = rows_known(p, descs[p]); nxt_start += int(rk); p += 1
+                continue
+            futures[p] = dl_ex.submit(download_shard_descriptor, descs[p], a.tmp_parquet_dir)
+            submitted += 1; p += 1
+            rk = rows_known(p - 1, descs[p - 1]) if nxt_start is not None else None
+            nxt_start = nxt_start + int(rk) if (nxt_start is not None and rk) else None
+
     try:
         while pos < len(descs):
             desc = descs[pos]
             if skippable(pos, desc, row_start):
                 r = int(rows_known(pos, desc))
-                if fut is not None:  # prefetched speculatively: discard + delete
-                    try:
-                        os.remove(str(fut.result()))
-                    except Exception:
-                        pass
-                    fut = None
+                _discard(pos)  # prefetched speculatively: discard + delete
                 print(f"parquet {pos}: skip download ({r} rows already done)", flush=True)
                 row_start += r; pos += 1
                 continue
+            fut = futures.pop(pos, None)
             if fut is None:
                 fut = dl_ex.submit(download_shard_descriptor, desc, a.tmp_parquet_dir)
-            path = fut.result(); fut = None
-            # prefetch N+1 while N fits (unless N+1 is provably skippable)
-            if pos + 1 < len(descs):
-                rk = rows_known(pos, desc)
-                nxt_start = row_start + int(rk) if rk else None
-                if nxt_start is None or not skippable(pos + 1, descs[pos + 1], nxt_start):
-                    fut = dl_ex.submit(download_shard_descriptor, descs[pos + 1], a.tmp_parquet_dir)
+            path = fut.result()
+            _ensure_ahead(pos + 1, row_start + int(rows_known(pos, desc))
+                          if rows_known(pos, desc) else None)
             res = process_parquet_file(path, pos, a, done, staging_dir, preview_dir, row_start)
             done |= res["idxs"]
             if res["complete"] and res["shortcut"]:
@@ -1137,6 +1164,8 @@ def run_shard_driver(a, descs, staging_dir):
                 break
             print(f"elapsed {(time.time() - t0) / 60:.1f} min, idx now {row_start}", flush=True)
     finally:
+        for p in list(futures):     # partial-stop: delete prefetched parquets
+            _discard(p)
         dl_ex.shutdown(wait=True, cancel_futures=True)
     print_summary(final_out)
     if getattr(a, "export_sft", True):
@@ -1393,6 +1422,8 @@ if __name__ == "__main__":
                     help="shorthand: first N shards of c/train-000xx-of-00044")
     ap.add_argument("--row_counts", default="",
                     help="comma-separated parquet row counts aligned with the shard list (enables download-free skip of done shards)")
+    ap.add_argument("--prefetch_shards", type=int, default=2,
+                    help="parquet shards to download ahead of the GPU (2 workers, bounded queue; peak /tmp <~7GB at 2)")
     ap.add_argument("--keep-parquet", dest="delete_downloaded_parquet", action="store_false",
                     help="do not delete downloaded parquets from /tmp after commit (default: delete; local --parquet_path files are never deleted)")
     ap.add_argument("--no-compact", dest="compact_on_start", action="store_false",

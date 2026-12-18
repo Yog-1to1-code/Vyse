@@ -194,6 +194,38 @@ def test_compile_batch_matches_single_heuristic():
     assert [p.text for p in encode_images_batch(imgs)] == single
 
 
+# ---------------------------------------------------------------- parallel prefetch driver
+def test_shard_driver_prefetches_ahead(tmp_path, monkeypatch):
+    import threading
+    import types
+    started = {i: threading.Event() for i in range(4)}
+    overlap = {}
+
+    def fake_download(desc, dest_dir):
+        i = int(desc["filename"].split("_")[1].split(".")[0])
+        started[i].set()
+        return desc["local_path"]
+
+    def fake_process(path, pos, a, done, staging_dir, preview_dir, row_start):
+        if pos == 0:  # while shard 0 "fits", shard 1 download must already run
+            overlap["saw_next"] = started[1].wait(timeout=5)
+        return dict(rows=2, complete=True, shortcut=True,
+                    idxs=set(range(row_start, row_start + 2)), staged_path="")
+
+    monkeypatch.setattr(fit, "download_shard_descriptor", fake_download)
+    monkeypatch.setattr(fit, "process_parquet_file", fake_process)
+    a = types.SimpleNamespace(out=str(tmp_path / "data"), tmp_parquet_dir=str(tmp_path / "pq"),
+                              limit=0, export_sft=False, delete_downloaded_parquet=False,
+                              prefetch_shards=2)
+    descs = [{"filename": f"s_{i}.parquet", "local_path": f"/fake/s_{i}.parquet"} for i in range(4)]
+    fit.run_shard_driver(a, descs, str(tmp_path / "data"))
+    assert overlap.get("saw_next") is True
+    index = json.loads((tmp_path / "data" / "index.json").read_text())
+    assert index["parquet_rows"] == {str(i): 2 for i in range(4)}
+    main_src = (ROOT / "training" / "fit_fivek_v2.py").read_text()
+    assert '"--prefetch_shards", type=int, default=2' in main_src
+
+
 # ---------------------------------------------------------------- notebook launch env
 def test_notebook_enforces_tmp_and_arena():
     txt = (ROOT / "notebooks" / "01_vyse_prepare_data.ipynb").read_text()
