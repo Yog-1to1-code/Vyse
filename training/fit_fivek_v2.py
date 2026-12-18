@@ -352,6 +352,24 @@ def _quantize_polish(inp, tgt_ok, vig_r, q, alive, passes=2):
     return q, best
 
 
+@torch.no_grad()
+def _significance_zero_small_groups(inp, tgt_ok, vig_r, q, best, cost_thr=0.35):
+    """Zero whole ev/wb/sat groups per image when dropping them costs
+    < ``cost_thr`` mean dE. Guards the selftest FP gate against borderline
+    +/-1-quantum fits on true-zero groups (seen on GPU: ev FP 25%, wb 33%,
+    while CPU was 0% — trajectory nondeterminism). Genuine 1-quantum ops
+    cost >1 dE to drop and survive. Returns (q, best)."""
+    for k in ("ev", "wb", "sat"):
+        cand = {kk: vv.clone() for kk, vv in q.items()}
+        cand[k] = torch.zeros_like(cand[k])
+        de_cand = mean_de(inp, tgt_ok, cand, vig_r)
+        drop = ((de_cand - best) < cost_thr) & (q[k].abs().sum(1) > 0)
+        if bool(drop.any()):
+            q[k][drop] = 0.0
+            best = torch.where(drop, de_cand, best)
+    return q, best
+
+
 def fit_batch(inp, tgt, early_stop_tol=EARLY_STOP_TOL):
     """inp/tgt [B,H,W,3] linear sRGB on DEV. Returns (quantised physical params, stats, alive)."""
     B, H, W, _ = inp.shape
@@ -372,6 +390,7 @@ def fit_batch(inp, tgt, early_stop_tol=EARLY_STOP_TOL):
     ph = phys(raw, alive)
     pre, q = mean_de(inp, tgt_ok, ph, vig_r), quantize(ph)
     q, post = _quantize_polish(inp, tgt_ok, vig_r, q, alive)
+    q, post = _significance_zero_small_groups(inp, tgt_ok, vig_r, q, post)
     ident = mean_de(inp, tgt_ok, {k: torch.zeros_like(v) for k, v in ph.items()}, vig_r)
     return q, dict(de_id=ident, de_pre=pre, de_q=post, explained=1 - post / ident.clamp_min(1e-3))
 
