@@ -2,9 +2,18 @@
 import numpy as np
 
 from training.eval_gate import evenly_spaced, mean_oklab_dist, parse_levels, score_render, summarize
+from vyse_mind.inference import _extract_input_ids
 
 GOOD = ('<vision>v</vision><critique>c</critique>'
         '<edit_ops>[{"op":"exposure","ev":0.5}]</edit_ops>')
+
+
+def test_extract_input_ids_shapes():
+    assert _extract_input_ids([1, 2]) == [1, 2]
+    assert _extract_input_ids({"input_ids": [3]}) == [3]
+    class _BE:
+        input_ids = [4, 5]
+    assert _extract_input_ids(_BE()) == [4, 5]
 
 
 def test_parse_levels():

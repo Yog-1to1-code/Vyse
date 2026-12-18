@@ -147,13 +147,18 @@ def run_gate(val_path, data_dir, adapter_path, n: int = 40, base_model: str | No
     results = []
     for r in rows:
         messages = r["messages"][:-1]  # system+user, exactly as inference builds them
+        from vyse_mind.inference import _extract_input_ids
         try:
-            ids = tok.apply_chat_template(messages, tokenize=True, return_tensors="pt",
+            enc = tok.apply_chat_template(messages, tokenize=True, return_tensors="pt",
                                           add_generation_prompt=True,
-                                          **chat_template_kwargs(tok)).to(model.device)
+                                          **chat_template_kwargs(tok))
         except TypeError:
-            ids = tok.apply_chat_template(messages, tokenize=True, return_tensors="pt",
-                                          add_generation_prompt=True).to(model.device)
+            enc = tok.apply_chat_template(messages, tokenize=True, return_tensors="pt",
+                                          add_generation_prompt=True)
+        ids = _extract_input_ids(enc)
+        if not torch.is_tensor(ids):
+            ids = torch.tensor(ids, dtype=torch.long)
+        ids = ids.to(model.device)
         with torch.no_grad():
             out = model.generate(ids, max_new_tokens=max_new_tokens, do_sample=False,
                                  pad_token_id=tok.eos_token_id)

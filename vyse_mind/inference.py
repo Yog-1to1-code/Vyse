@@ -41,6 +41,16 @@ def generate(photo_ir: str, intent: str = "[AUTO]", *, backend: str = "auto",
     return parse_mind_response(text)
 
 
+def _extract_input_ids(enc):
+    """apply_chat_template(return_tensors='pt') returns a tensor on older
+    transformers but a BatchEncoding on 5.x — generate() needs the tensor."""
+    if hasattr(enc, "input_ids"):
+        return enc.input_ids
+    if isinstance(enc, dict):
+        return enc["input_ids"]
+    return enc
+
+
 def chat_template_kwargs(tok) -> dict:
     """enable_thinking=False — ONLY when the tokenizer's chat template exposes
     that variable (Qwen3 thinking templates); 2507-instruct has no <think>
@@ -73,11 +83,15 @@ def _run_peft(messages, adapter_path, base_model, max_tokens) -> str:
     base = AutoModelForCausalLM.from_pretrained(base_model, torch_dtype=dtype)
     model = PeftModel.from_pretrained(base, adapter_path).to(device).eval()
     try:
-        ids = tok.apply_chat_template(messages, return_tensors="pt", add_generation_prompt=True,
-                                      **chat_template_kwargs(tok)).to(device)
+        enc = tok.apply_chat_template(messages, return_tensors="pt", add_generation_prompt=True,
+                                      **chat_template_kwargs(tok))
     except TypeError:
-        ids = tok.apply_chat_template(messages, return_tensors="pt",
-                                      add_generation_prompt=True).to(device)
+        enc = tok.apply_chat_template(messages, return_tensors="pt",
+                                      add_generation_prompt=True)
+    ids = _extract_input_ids(enc)
+    if not torch.is_tensor(ids):
+        ids = torch.tensor(ids, dtype=torch.long)
+    ids = ids.to(device)
     with torch.no_grad():
         out = model.generate(ids, max_new_tokens=max_tokens, do_sample=True, temperature=0.2,
                              pad_token_id=tok.eos_token_id)
