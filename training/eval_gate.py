@@ -103,7 +103,10 @@ def summarize(results: list[dict]) -> dict:
 
 
 def run_gate(val_path, data_dir, adapter_path, n: int = 40, base_model: str | None = None,
-             max_new_tokens: int = 1024) -> dict:
+             max_new_tokens: int = 1024, oracle: bool = False) -> dict:
+    """oracle=True: mock generator returns each row's ground-truth completion
+    (exercises loader/parser/schema/engine/critic/scorer on real Drive data
+    with no model weights — CPU dry run before the GPU training finishes)."""
     import torch
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -112,6 +115,26 @@ def run_gate(val_path, data_dir, adapter_path, n: int = 40, base_model: str | No
     from vyse_mind.inference import chat_template_kwargs
 
     rows = evenly_spaced([json.loads(l) for l in Path(val_path).read_text().splitlines() if l.strip()], n)
+    if oracle:
+        results = []
+        for r in rows:
+            text = r["messages"][-1]["content"]
+            xml_ok, schema_ok, plan = parse_levels(text)
+            row = {"image": r.get("image"), "xml_ok": xml_ok, "schema_ok": schema_ok, "oracle": True}
+            if schema_ok:
+                before = load_preview_linear(data_dir, r.get("image"))
+                if before is None:
+                    row["render_error"] = "preview not found"
+                else:
+                    try:
+                        row.update(score_render(before, plan.edit_ops, r.get("edit_ops") or []))
+                    except Exception as exc:
+                        row["render_error"] = f"{type(exc).__name__}: {exc}"
+            results.append(row)
+            print(f"EVAL(oracle) {r.get('image')} xml={xml_ok} schema={schema_ok} "
+                  f"deltaE={row.get('deltaE_x100')} explained={row.get('explained')} "
+                  f"critic_clean={row.get('critic_clean')} err={row.get('render_error')}", flush=True)
+        return {"summary": summarize(results), "rows": results}
     tok = AutoTokenizer.from_pretrained(base_model or BASE_MODEL)
     major = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else None
     precision = select_precision(major)
@@ -155,11 +178,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--val", required=True)
     ap.add_argument("--data-dir", required=True, help="dir holding previews_*.tar (dataset dir)")
-    ap.add_argument("--adapter", required=True)
+    ap.add_argument("--adapter", default=None, help="required unless --oracle")
+    ap.add_argument("--oracle", action="store_true", help="mock generator = ground-truth completion (CPU dry run)")
     ap.add_argument("--n", type=int, default=40)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
-    report = run_gate(args.val, args.data_dir, args.adapter, n=args.n)
+    if not args.adapter and not args.oracle:
+        ap.error("--adapter required (or use --oracle)")
+    report = run_gate(args.val, args.data_dir, args.adapter, n=args.n, oracle=args.oracle)
     print(json.dumps(report["summary"], indent=2))
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=2))

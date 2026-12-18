@@ -315,6 +315,54 @@ def preflight(data_path, val_path, out_dir, tokenizer=None, max_len: int = MAX_L
             "max_len": max_len, "preflight": "PASS"}
 
 
+def full_token_audit(split_records: dict, tokenizer, max_len: int = MAX_LEN_DEFAULT) -> dict:
+    """Tokenize EVERY row of every split (CPU, ~15s for 4,172 rows):
+    max length, rows over max_len, zero-completion rows, EOS (<|im_end|>)
+    attached at every completion end, and prompt-id parity with
+    vyse_mind.inference.build_prompt on the first row of the first split."""
+    eos_id = None
+    if hasattr(tokenizer, "convert_tokens_to_ids"):
+        try:
+            eos_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        except Exception:
+            eos_id = None
+    if eos_id is None:
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+    out = {}
+    bad = []
+    for name, records in split_records.items():
+        lens, over, zero_comp, eos_bad = [], 0, 0, 0
+        for i, r in enumerate(records):
+            ex = build_example(r, tokenizer, max_len=10 ** 9)  # measure, don't raise yet
+            lens.append(len(ex["input_ids"]))
+            if len(ex["input_ids"]) > max_len:
+                over += 1; bad.append(f"{name}[{i}] len {len(ex['input_ids'])} > {max_len}")
+            if ex["n_completion"] <= 0:
+                zero_comp += 1; bad.append(f"{name}[{i}] zero completion tokens")
+            # chat template ends "<|im_end|>\n": EOS must be in the final 2 tokens
+            if eos_id is not None and eos_id not in ex["input_ids"][-2:]:
+                eos_bad += 1; bad.append(f"{name}[{i}] completion does not end with <|im_end|>")
+        out[name] = {"rows": len(records), "max_len": max(lens) if lens else 0,
+                     "over_max": over, "zero_completion": zero_comp, "eos_bad": eos_bad}
+    # prompt parity vs runtime inference on first row
+    prompt_match = None
+    first = next((r for recs in split_records.values() if recs for r in recs[:1]), None)
+    if first is not None:
+        from vyse_mind.inference import build_prompt
+        user = first["messages"][1]["content"]
+        ir = user.split("\n\n", 1)[1] if "\n\n" in user else user
+        inf_msgs = build_prompt(ir, first.get("intent") or "[AUTO]")
+        inf_ids = _render_ids(tokenizer, inf_msgs, add_generation_prompt=True)
+        ex_ids = _render_ids(tokenizer, first["messages"][:-1], add_generation_prompt=True)
+        prompt_match = (inf_ids == ex_ids)
+        if not prompt_match:
+            bad.append("prompt ids != vyse_mind.inference.build_prompt rendering on sample row")
+    out["prompt_matches_inference"] = prompt_match
+    out["audit"] = "FAIL" if bad else "PASS"
+    out["problems"] = bad[:20]
+    return out
+
+
 def collate_check(records: list[dict], max_len: int = MAX_LEN_DEFAULT) -> dict:
     """Token-free structural check: every record has system/user/assistant
     messages ending in a valid 3-block plan (template traces use [] ops)."""
@@ -491,9 +539,9 @@ def smoke_test(data: str | None, out_dir: str = "out/sft", fresh: bool = False,
     return info
 
 
-def _load_tokenizer():
+def _load_tokenizer(base_model: str = BASE_MODEL):
     from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(BASE_MODEL)
+    tok = AutoTokenizer.from_pretrained(base_model)
     if tok.pad_token is None:
         try:
             tok.pad_token = "<|endoftext|>"
@@ -508,29 +556,36 @@ def train(args) -> None:
     from transformers import AutoModelForCausalLM, BitsAndBytesConfig, TrainingArguments, Trainer
 
     cuda_major = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else None
-    precision = select_precision(cuda_major)
+    precision = select_precision(cuda_major) if args.precision == "auto" else args.precision
     use_bf16 = precision == "bf16"
+    base_model = args.base_model or BASE_MODEL
 
     # --- pre-flight BEFORE any weights load (tokenizer files only) ---
-    tok = _load_tokenizer()
+    tok = _load_tokenizer(base_model)
     print(json.dumps(preflight(args.data, args.val_data, args.out, tokenizer=tok,
                                max_len=args.max_len, expect_train=args.expect_train,
                                expect_val=args.expect_val), indent=2), flush=True)
 
-    bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                             bnb_4bit_compute_dtype=torch.bfloat16 if use_bf16 else torch.float16,
-                             bnb_4bit_use_double_quant=True)
+    def _load(attn):
+        if args.no_quant:  # CPU tiny-model path: plain fp32, no bitsandbytes
+            return AutoModelForCausalLM.from_pretrained(
+                base_model, torch_dtype=torch.float32, attn_implementation=attn)
+        bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                 bnb_4bit_compute_dtype=torch.bfloat16 if use_bf16 else torch.float16,
+                                 bnb_4bit_use_double_quant=True)
+        return AutoModelForCausalLM.from_pretrained(
+            base_model, quantization_config=bnb, device_map="auto",
+            attn_implementation=attn)
     try:
-        model = AutoModelForCausalLM.from_pretrained(
-            BASE_MODEL, quantization_config=bnb, device_map="auto",
-            attn_implementation="sdpa")
+        model = _load("sdpa")
     except (TypeError, ValueError) as exc:  # older torch without SDPA path
         print(f"sdpa unavailable ({exc}); falling back to eager attention", flush=True)
-        model = AutoModelForCausalLM.from_pretrained(
-            BASE_MODEL, quantization_config=bnb, device_map="auto",
-            attn_implementation="eager")
+        model = _load("eager")
     model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    if args.no_quant:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    else:
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
     if hasattr(model, "enable_input_require_grads"):
         model.enable_input_require_grads()
 
@@ -595,19 +650,35 @@ def main():
                     help="deterministic eval slice incl. longest record; 0 = all val rows")
     ap.add_argument("--expect-train", type=int, default=None)
     ap.add_argument("--expect-val", type=int, default=None)
+    ap.add_argument("--base-model", default=None, help="override base model id/path (tiny CPU smoke)")
+    ap.add_argument("--no-quant", action="store_true", help="plain fp32 load, no bitsandbytes (CPU tiny-model smoke)")
+    ap.add_argument("--precision", default="auto", choices=["auto", "fp16", "bf16", "none"],
+                    help="'none' = fp32 both off (CPU tiny-model smoke)")
     ap.add_argument("--smoke-test", action="store_true", help="token-free CPU structural check, no downloads")
     ap.add_argument("--preflight-only", action="store_true",
                     help="load tokenizer only, run the fast gate, exit (no weights, no CUDA training)")
+    ap.add_argument("--preflight-full", action="store_true",
+                    help="tokenize EVERY row of train+val and audit lengths/masking/EOS (CPU, ~15s)")
     args = ap.parse_args()
     if args.smoke_test:
         print(json.dumps(smoke_test(args.data, out_dir=args.out, fresh=args.fresh,
                                     init_adapter=args.init_adapter), indent=2))
         return
-    if args.preflight_only:
-        tok = _load_tokenizer()
+    if args.preflight_only or args.preflight_full:
+        tok = _load_tokenizer(args.base_model or BASE_MODEL)
         print(json.dumps(preflight(args.data, args.val_data, args.out, tokenizer=tok,
                                    max_len=args.max_len, expect_train=args.expect_train,
-                                   expect_val=args.expect_val), indent=2))
+                                   expect_val=args.expect_val), indent=2), flush=True)
+        if args.preflight_full:
+            splits = {}
+            if args.data:
+                splits["train"] = load_records(args.data)
+            if args.val_data:
+                splits["val"] = load_records(args.val_data)
+            audit = full_token_audit(splits, tok, max_len=args.max_len)
+            print(json.dumps(audit, indent=2), flush=True)
+            if audit["audit"] != "PASS":
+                raise SystemExit(f"FULL TOKEN AUDIT FAIL: {audit['problems'][:3]}")
         return
     if not args.data:
         ap.error("--data required (or use --smoke-test / --preflight-only)")

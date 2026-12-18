@@ -9,7 +9,7 @@ import pytest
 from training.train_sft_cuda import (
     ABORT_GRAD_NORM, ABORT_VMRSS_GB, MIN_FREE_GB, PreflightError,
     SFTTokenDataset, build_example, chat_template_kwargs, collate_check,
-    collate_fn, lora_config_dict, load_records, preflight, select_precision,
+    collate_fn, full_token_audit, lora_config_dict, load_records, preflight, select_precision,
     select_records, telemetry_violations, training_kwargs,
 )
 from vyse_mind.inference import build_prompt, chat_template_kwargs as inf_kwargs
@@ -49,6 +49,9 @@ class FakeTokenizer:
                 self.vocab[tok] = len(self.vocab) + 2
             ids.append(self.vocab[tok])
         return ids
+
+    def convert_tokens_to_ids(self, tok):
+        return self.vocab.setdefault(tok, len(self.vocab) + 2)
 
     def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False, **kw):
         parts = []
@@ -217,6 +220,23 @@ def test_select_records_includes_longest():
     sel = select_records(recs, 4)
     assert 4 < len(sel) <= 5 and recs[7] in sel  # longest always present
     assert select_records(recs, 0) == recs
+
+
+def test_full_token_audit_pass_and_fail():
+    tok = FakeTokenizer()
+    tok.convert_tokens_to_ids("<|im_end|>")  # register eos token id
+    recs = {"train": [make_record(), make_record()], "val": [make_record()]}
+    audit = full_token_audit(recs, tok, max_len=3072)
+    assert audit["audit"] == "PASS" and audit["train"]["rows"] == 2
+    assert audit["prompt_matches_inference"] is True
+    assert audit["train"]["eos_bad"] == 0 and audit["train"]["over_max"] == 0
+    bad = full_token_audit(recs, tok, max_len=5)
+    assert bad["audit"] == "FAIL" and bad["train"]["over_max"] == 2
+
+
+def test_training_kwargs_precision_none_cpu():
+    kw = training_kwargs("out", precision="none")
+    assert kw["bf16"] is False and kw["fp16"] is False
 
 
 # ---------------- telemetry hard aborts ---------------- #
