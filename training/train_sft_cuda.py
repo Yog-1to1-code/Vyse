@@ -504,7 +504,7 @@ def make_telemetry_callback(out_dir):
                 return
             now = time.time()
             step = int(state.global_step)
-            loss = logs.get("loss")
+            loss = logs.get("loss", logs.get("eval_loss"))  # eval logs carry eval_loss only
             grad_norm = logs.get("grad_norm")
             vram_gb = None
             try:
@@ -524,7 +524,7 @@ def make_telemetry_callback(out_dir):
             total = int(getattr(state, "max_steps", 0) or 0)
             eta_min = ((total - step) * s_per_step / 60.0) if total > step and s_per_step > 0 else -1.0
             epoch = float(getattr(state, "epoch", 0.0) or 0.0)
-            print(f"TELEMETRY step={step} epoch={epoch:.3f} loss={float(loss):.4f} "
+            print(f"TELEMETRY step={step} epoch={epoch:.3f} loss={float(loss or 0.0):.4f} "
                   f"lr={float(logs.get('lr', 0.0)):.2e} grad_norm={float(grad_norm or 0.0):.3f} "
                   f"vram_GB={(vram_gb or 0.0):.2f} VmRSS_GB={(vmrss or 0.0):.2f} "
                   f"s/step={s_per_step:.2f} eta_min={eta_min:.1f}", flush=True)
