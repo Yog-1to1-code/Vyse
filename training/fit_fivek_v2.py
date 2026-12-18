@@ -200,17 +200,17 @@ if _HAVE_TORCH:
               bands=_T([5., .05, .01] * 8), grade=_T([.005] * 4), vig=_T([.1]))
 else:
     SC = LOB = HIB = QT = {k: None for k in DIMS}
-W2 = dict(ev=.01, wb=.1, tone=.06, sat=.06, bands=.3, grade=.2, vig=.08)          # L2 prior (raw units)
-W1 = dict(ev=0., wb=0., tone=.03, sat=.015, bands=.3, grade=.2, vig=.05)         # sparsity
+W2 = dict(ev=.01, wb=.1, tone=.03, sat=.06, bands=.3, grade=.05, vig=.08)         # L2 prior (raw units)
+W1 = dict(ev=0., wb=0., tone=.015, sat=.015, bands=.3, grade=.05, vig=.05)        # sparsity
 # (name, group, idx, min mean-dE cost to keep)
-# Thresholds halved in run_05b: at the old values several dropped ops stack
-# their individual <thr costs into ~0.3-0.5 residual dE (selftest fitted
-# dE 0.79 vs gate 0.55) and vig was reg-shrunk (err 0.20). Prune still
-# removes noise-only ops (cost ~0), keeping false-positives at 0.
-PRUNE = [("vig", "vig", [0], .15), ("grade_hi", "grade", [2, 3], .12), ("grade_sh", "grade", [0, 1], .12),
-         ("bands", "bands", list(range(24)), .15), ("matte", "tone", [3], .08), ("shadows", "tone", [1], .10),
-         ("highlights", "tone", [2], .10), ("contrast", "tone", [0], .10), ("sat", "sat", [0], .10),
-         ("wb", "wb", [0, 1], .08), ("ev", "ev", [0], .05)]
+# Thresholds quartered from the originals (run_05b, tuned on CPU VM): dropped
+# ops stack their individual <thr costs into residual dE (selftest fitted
+# dE 0.79 vs gate 0.55; vig was reg-shrunk, err 0.20). Prune still removes
+# noise-only ops (cost ~0), keeping false-positives at 0 on the selftest.
+PRUNE = [("vig", "vig", [0], .07), ("grade_hi", "grade", [2, 3], .06), ("grade_sh", "grade", [0, 1], .06),
+         ("bands", "bands", list(range(24)), .07), ("matte", "tone", [3], .04), ("shadows", "tone", [1], .05),
+         ("highlights", "tone", [2], .05), ("contrast", "tone", [0], .05), ("sat", "sat", [0], .05),
+         ("wb", "wb", [0, 1], .04), ("ev", "ev", [0], .03)]
 STAGES = [(["ev"], 40), (["ev", "wb"], 40), (["ev", "wb", "tone"], 60), (["ev", "wb", "tone", "sat", "bands"], 70),
           (["ev", "wb", "tone", "sat", "bands", "grade"], 70), (list(DIMS), 80)]
 
@@ -300,6 +300,58 @@ def quantize(ph):
     return q
 
 
+def _phys_bound(k, bound):
+    """Physical-param bound tensor [1,d] for group k from raw LOB/HIB * SC."""
+    return torch.as_tensor(bound, dtype=torch.float32, device=DEV) * SC[k]
+
+
+@torch.no_grad()
+def _quantize_polish(inp, tgt_ok, vig_r, q, alive, passes=2):
+    """Quantization-aware discrete polish: rounding continuous params to the
+    Schema-v2 grid independently per-parameter costs ~+0.11-0.13 mean dE
+    (measured on the CPU selftest: de_pre 0.47-0.51 -> de_q 0.60-0.62).
+    Coordinate descent on the grid: for each element, try +/-1 quantum
+    (alive dims only, bounds-clamped), keep the per-image best of
+    {current, +step, -step}. 2 passes or until no improvement. Returns
+    (q, per-image mean dE)."""
+    q = {k: v.clone() for k, v in q.items()}
+    best = mean_de(inp, tgt_ok, q, vig_r)
+    for _ in range(passes):
+        improved = False
+        for k in DIMS:
+            lo, hi = _phys_bound(k, LOB[k]), _phys_bound(k, HIB[k])
+            for j in range(q[k].shape[1]):
+                step = float(QT[k].reshape(-1)[j])
+                cands = []
+                for sgn in (1.0, -1.0):
+                    cand = q[k].clone()
+                    cand[:, j] = (cand[:, j] + sgn * step * alive[k][:, j]).clamp(
+                        float(lo.reshape(-1)[j]), float(hi.reshape(-1)[j]))
+                    ph = dict(q); ph[k] = cand
+                    cands.append(mean_de(inp, tgt_ok, ph, vig_r))
+                des = torch.stack([best, cands[0], cands[1]], 1)   # [B,3]
+                pick = des.argmin(1)
+                better = pick > 0
+                if not bool(better.any()):
+                    continue
+                improved = True
+                plus = pick == 1
+                minus = pick == 2
+                cand_p, cand_m = dict(), dict()
+                for sgn, sel in ((1.0, plus), (-1.0, minus)):
+                    cand = q[k].clone()
+                    cand[:, j] = (cand[:, j] + sgn * step * alive[k][:, j]).clamp(
+                        float(lo.reshape(-1)[j]), float(hi.reshape(-1)[j]))
+                    cand_m[sgn] = cand
+                newcol = torch.where(plus, cand_m[1.0][:, j],
+                                     torch.where(minus, cand_m[-1.0][:, j], q[k][:, j]))
+                q[k][:, j] = newcol
+                best = des.gather(1, pick[:, None])[:, 0]
+        if not improved:
+            break
+    return q, best
+
+
 def fit_batch(inp, tgt, early_stop_tol=EARLY_STOP_TOL):
     """inp/tgt [B,H,W,3] linear sRGB on DEV. Returns (quantised physical params, stats, alive)."""
     B, H, W, _ = inp.shape
@@ -316,10 +368,10 @@ def fit_batch(inp, tgt, early_stop_tol=EARLY_STOP_TOL):
         drop = (mean_de(inp, tgt_ok, phys(raw, a2), vig_r) - cur) < thr
         alive[key][:, idx] *= (~drop).float()[:, None]
         cur = mean_de(inp, tgt_ok, phys(raw, alive), vig_r)
-    run_stage(inp, tgt_ok, vig_r, raw, alive, list(DIMS), 80, lr=0.02, early_stop_tol=early_stop_tol)  # polish survivors
+    run_stage(inp, tgt_ok, vig_r, raw, alive, list(DIMS), 200, lr=0.02, early_stop_tol=early_stop_tol)  # polish survivors
     ph = phys(raw, alive)
     pre, q = mean_de(inp, tgt_ok, ph, vig_r), quantize(ph)
-    post = mean_de(inp, tgt_ok, q, vig_r)
+    q, post = _quantize_polish(inp, tgt_ok, vig_r, q, alive)
     ident = mean_de(inp, tgt_ok, {k: torch.zeros_like(v) for k, v in ph.items()}, vig_r)
     return q, dict(de_id=ident, de_pre=pre, de_q=post, explained=1 - post / ident.clamp_min(1e-3))
 
