@@ -195,6 +195,41 @@ def targets_matrix(records) -> np.ndarray:
     return Y
 
 
+def fit_regressor(X, Y):
+    """Vyse-Prior: HistGradientBoosting per target when sklearn is present
+    (Colab CPU), else closed-form Ridge. Returns (kind, models, aux)."""
+    try:
+        from sklearn.ensemble import HistGradientBoostingRegressor
+        models = []
+        for j in range(Y.shape[1]):
+            m = HistGradientBoostingRegressor(max_iter=200, learning_rate=0.06,
+                                              max_depth=3, random_state=42)
+            m.fit(X, Y[:, j])
+            models.append(m)
+        return ("histgb", models, None)
+    except Exception:
+        return ("ridge", ridge_fit(X, Y), None)
+
+
+def regressor_predict(fitted, X):
+    kind, models, aux = fitted
+    X = np.asarray(X, float)
+    if kind == "ridge":
+        return ridge_predict(models, X)
+    return np.column_stack([m.predict(X) for m in models])
+
+
+def candidate_stats(dists, identity_dists, cleans) -> dict:
+    if not dists:
+        return None
+    d = np.asarray(dists, float); d0 = np.asarray(identity_dists, float)
+    explained = 1.0 - d / np.maximum(d0, 1e-9)
+    return {"mean_dE": round(float(d.mean()), 4), "median_dE": round(float(np.median(d)), 4),
+            "explained_p50": round(float(np.median(explained)), 4),
+            "critic_clean_pct": round(100.0 * float(np.mean(cleans)), 2) if cleans else None,
+            "n": len(d)}
+
+
 def regressor_ops(pred_row: np.ndarray) -> list[dict]:
     from vyse_mind.schema import EditOp, ops_to_v8
     grouped: dict[str, dict] = {}
@@ -238,13 +273,15 @@ def run_ladder(data_dir, limit: int = 0) -> dict:
         val_recs = val_recs[:limit]
     Xtr = np.array([numeric_features(r["messages"][1]["content"]) for r in train_recs])
     Ytr = targets_matrix(train_recs)
-    model = ridge_fit(Xtr, Ytr)
+    model = fit_regressor(Xtr, Ytr)
     median = _median_plan(train_recs)
+    from vyse_critic.physics import analyze_images as _critic
 
     def dist(a, b):
         return mean_oklab_dist(a, b) * 100.0
 
     cands = {"identity": [], "median": [], "ridge": [], "oracle": []}
+    cleans = {"identity": [], "median": [], "ridge": [], "oracle": []}
     skipped = 0
     for r in val_recs:
         before = load_preview_linear(data_dir, r.get("image"))
@@ -259,7 +296,7 @@ def run_ladder(data_dir, limit: int = 0) -> dict:
         else:
             tgt = downscale_area(np.asarray(tgt, np.float32), 256)
         photo_ir = r["messages"][1]["content"]
-        pred = ridge_predict(model, numeric_features(photo_ir)[None, :])[0]
+        pred = regressor_predict(model, numeric_features(photo_ir)[None, :])[0]
         renders = {
             "identity": before,
             "median": apply_ops(before, median),
@@ -268,17 +305,22 @@ def run_ladder(data_dir, limit: int = 0) -> dict:
         }
         for k, img in renders.items():
             cands[k].append(dist(img, tgt))
-    out = {"n": len(cands["identity"]), "skipped_no_preview": skipped}
+            try:
+                cleans[k].append(bool(_critic(before, img).clean))
+            except Exception:
+                cleans[k].append(False)
+    out = {"n": len(cands["identity"]), "skipped_no_preview": skipped,
+           "regressor": model[0]}
     d_id = float(np.mean(cands["identity"])) if cands["identity"] else 0.0
     d_or = float(np.mean(cands["oracle"])) if cands["oracle"] else 0.0
     for k, vals in cands.items():
-        if not vals:
+        st = candidate_stats(vals, cands["identity"], cleans[k])
+        if st is None:
             out[k] = None
             continue
         gain = ((d_id - float(np.mean(vals))) / (d_id - d_or)) if (d_id - d_or) > 1e-9 else 0.0
-        out[k] = {"mean_dE": round(float(np.mean(vals)), 4),
-                  "median_dE": round(float(np.median(vals)), 4),
-                  "pct_oracle_gain_captured": round(100.0 * gain, 2) if k != "oracle" else 100.0}
+        st["pct_oracle_gain_captured"] = round(100.0 * gain, 2) if k != "oracle" else 100.0
+        out[k] = st
     out["median_ops"] = median
     out["op_frequency_train"] = op_frequency(train_recs)
     return out
@@ -294,7 +336,11 @@ def main():
         train = load_jsonl(Path(args.data_dir) / "dataset_train.jsonl")
         print(json.dumps(op_frequency(train), indent=2))
         return
-    print(json.dumps(run_ladder(args.data_dir, limit=args.limit), indent=2, default=str))
+    report = run_ladder(args.data_dir, limit=args.limit)
+    print(json.dumps(report, indent=2, default=str))
+    out_path = Path(args.data_dir) / "baseline_ladder.json"
+    out_path.write_text(json.dumps(report, indent=2, default=str))
+    print(f"saved -> {out_path}")
 
 
 if __name__ == "__main__":

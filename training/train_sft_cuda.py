@@ -829,7 +829,8 @@ def main():
     ap.add_argument("--expect-train", type=int, default=None)
     ap.add_argument("--expect-val", type=int, default=None)
     ap.add_argument("--base-model", default=None, help="override base model id/path (tiny CPU smoke)")
-    ap.add_argument("--no-quant", action="store_true", help="plain fp32 load, no bitsandbytes (CPU tiny-model smoke)")
+    ap.add_argument("--no-quant", "--no-4bit", dest="no_quant", action="store_true",
+                    help="plain load, no bitsandbytes (CPU tiny smoke; Qwen3-1.7B fp16 via --dtype fp16)")
     ap.add_argument("--precision", default="auto", choices=["auto", "fp16", "bf16", "none"],
                     help="'none' = fp32 both off (CPU tiny-model smoke)")
     ap.add_argument("--backend", default="auto", choices=["auto", "unsloth", "plain"],

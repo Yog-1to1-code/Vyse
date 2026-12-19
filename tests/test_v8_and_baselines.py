@@ -4,8 +4,8 @@ import pytest
 
 from training.build_dataset import to_chat_record_v8
 from training.eval_baselines import (
-    FEATURE_NAMES, _median_plan, numeric_features, op_frequency,
-    regressor_ops, ridge_fit, ridge_predict, targets_matrix,
+    FEATURE_NAMES, _median_plan, candidate_stats, fit_regressor, numeric_features, op_frequency,
+    regressor_ops, regressor_predict, ridge_fit, ridge_predict, targets_matrix,
 )
 from training.train_sft_cuda import LengthGroupedBatchSampler, span_cross_entropy
 from vyse_eye.compiler import downsample_photo_ir_grid
@@ -93,6 +93,16 @@ def test_numeric_features_and_ridge_regressor():
     assert pred.shape == (2, Y.shape[1])
     ops = regressor_ops(pred[0])
     assert all(0 <= abs(float(o.get("ev", 0))) <= 3 for o in ops if o["op"] == "exposure")
+
+
+def test_candidate_stats_and_regressor_fallback():
+    st = candidate_stats([10.0, 0.0, 5.0], [10.0, 10.0, 10.0], [True, False, True])
+    assert st["mean_dE"] == 5.0 and st["median_dE"] == 5.0
+    assert st["explained_p50"] == 0.5 and st["critic_clean_pct"] == round(200 / 3, 2)
+    X = np.random.default_rng(0).normal(size=(30, 26))
+    Y = np.random.default_rng(1).normal(size=(30, 10)) * 0.1
+    fitted = fit_regressor(X, Y)  # histgb on Colab, ridge locally without sklearn
+    assert regressor_predict(fitted, X).shape == (30, 10)
 
 
 def test_length_grouped_sampler():
