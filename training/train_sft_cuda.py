@@ -67,16 +67,33 @@ def select_precision(cuda_major: int | None) -> str:
     return "bf16" if (cuda_major is not None and cuda_major >= 8) else "fp16"
 
 
+UNSLOTH_MODEL = "unsloth/Qwen3-4B-Instruct-2507-unsloth-bnb-4bit"
+
+
+def resolve_backend(backend: str, cuda_available: bool, no_quant: bool) -> str:
+    """auto -> unsloth on CUDA (2-3x T4 speedup), plain on CPU/tiny path.
+    Explicit unsloth/plain honored (except no_quant tiny-CPU always plain)."""
+    if no_quant:
+        return "plain"
+    if backend == "unsloth":
+        return "unsloth"
+    if backend == "plain":
+        return "plain"
+    return "unsloth" if cuda_available else "plain"
+
+
 def training_kwargs(out_dir, epochs: float = 2.0, max_steps: int = 0,
                     precision: str = "fp16", save_steps: int = 50,
                     save_total_limit: int = 3, seed: int = 42,
-                    learning_rate: float = 1e-4) -> dict:
+                    learning_rate: float = 1e-4, per_device_bs: int = 1,
+                    grad_accum: int = 16, use_liger: bool = False) -> dict:
     """TrainingArguments kwargs (pure dict; applied in train())."""
     kw = dict(
         output_dir=str(out_dir),
-        per_device_train_batch_size=1,
+        per_device_train_batch_size=int(per_device_bs),
         per_device_eval_batch_size=1,
-        gradient_accumulation_steps=16,
+        gradient_accumulation_steps=int(grad_accum),
+        group_by_length=True,
         num_train_epochs=float(epochs),
         learning_rate=float(learning_rate),
         lr_scheduler_type="cosine",
@@ -102,6 +119,7 @@ def training_kwargs(out_dir, epochs: float = 2.0, max_steps: int = 0,
         remove_unused_columns=False,
         dataloader_num_workers=0,
         prediction_loss_only=True,  # eval never materializes full-vocab logits (VRAM)
+        use_liger_kernel=bool(use_liger),
     )
     if max_steps and int(max_steps) > 0:
         kw["max_steps"] = int(max_steps)
@@ -123,6 +141,8 @@ def adapt_training_kwargs(kw: dict, param_names) -> dict:
                 kw.pop(old)
     if "prediction_loss_only" in kw and "prediction_loss_only" not in param_names:
         kw.pop("prediction_loss_only")  # older transformers: eval logits risk noted, accept
+    if "use_liger_kernel" in kw and "use_liger_kernel" not in param_names:
+        kw.pop("use_liger_kernel")
     return kw
 
 
@@ -617,29 +637,58 @@ def train(args) -> None:
         return AutoModelForCausalLM.from_pretrained(
             base_model, quantization_config=bnb, device_map="auto",
             attn_implementation=attn)
-    try:
-        model = _load("sdpa")
-    except (TypeError, ValueError) as exc:  # older torch without SDPA path
-        print(f"sdpa unavailable ({exc}); falling back to eager attention", flush=True)
-        model = _load("eager")
-    model.config.use_cache = False
-    if args.no_quant:
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    else:
-        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
-    if hasattr(model, "enable_input_require_grads"):
-        model.enable_input_require_grads()
-
     resume = resolve_resume(args.out, fresh=args.fresh)
-    if resume["resume_from_checkpoint"]:
-        print(f"auto-resuming from {resume['resume_from_checkpoint']}", flush=True)
-        peft_cfg = LoraConfig(**lora_config_dict())  # Trainer loads adapter weights from checkpoint
-    elif args.init_adapter:
-        model = PeftModel.from_pretrained(model, args.init_adapter, is_trainable=True)
-        peft_cfg = None
-        print(f"initialising from adapter {args.init_adapter}", flush=True)
-    else:
-        peft_cfg = LoraConfig(**lora_config_dict())
+    backend = resolve_backend(args.backend, torch.cuda.is_available(), args.no_quant)
+    use_liger = False
+    peft_cfg = None
+    model = None
+    if backend == "unsloth":
+        try:
+            from unsloth import FastLanguageModel
+            unsloth_id = UNSLOTH_MODEL if base_model == BASE_MODEL else base_model
+            model, _utok = FastLanguageModel.from_pretrained(
+                unsloth_id, max_seq_length=args.max_len, load_in_4bit=True, dtype=None)
+            model.config.use_cache = False
+            if resume["resume_from_checkpoint"]:
+                print(f"auto-resuming from {resume['resume_from_checkpoint']}", flush=True)
+            if args.init_adapter and not resume["resume_from_checkpoint"]:
+                model = PeftModel.from_pretrained(model, args.init_adapter, is_trainable=True)
+                print(f"initialising from adapter {args.init_adapter}", flush=True)
+            else:
+                # lora_dropout=0 + bias="none" are REQUIRED for Unsloth fast LoRA kernels
+                model = FastLanguageModel.get_peft_model(
+                    model, r=LORA_R, lora_alpha=LORA_ALPHA, lora_dropout=0, bias="none",
+                    target_modules=list(TARGET_MODULES),
+                    use_gradient_checkpointing="unsloth", random_state=args.seed)
+            print(f"backend=unsloth model={unsloth_id}", flush=True)
+        except Exception as exc:
+            print(f"UNSLOTH FAILED ({type(exc).__name__}: {exc}); falling back plain+liger", flush=True)
+            model = None
+            backend = "plain"
+            use_liger = True
+    if model is None:  # plain (or liger fallback) path — verified CPU/GPU codepath
+        try:
+            model = _load("sdpa")
+        except (TypeError, ValueError) as exc:  # older torch without SDPA path
+            print(f"sdpa unavailable ({exc}); falling back to eager attention", flush=True)
+            model = _load("eager")
+        model.config.use_cache = False
+        if args.no_quant:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        else:
+            model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+        if resume["resume_from_checkpoint"]:
+            print(f"auto-resuming from {resume['resume_from_checkpoint']}", flush=True)
+            peft_cfg = LoraConfig(**lora_config_dict())  # Trainer loads adapter weights from checkpoint
+        elif args.init_adapter:
+            model = PeftModel.from_pretrained(model, args.init_adapter, is_trainable=True)
+            peft_cfg = None
+            print(f"initialising from adapter {args.init_adapter}", flush=True)
+        else:
+            peft_cfg = LoraConfig(**lora_config_dict())
+    print(f"backend={backend} liger={use_liger} bs={args.per_device_bs} accum={args.grad_accum}", flush=True)
 
     train_recs = select_records(load_records(args.data), args.train_limit)
     print(f"train rows used: {len(train_recs)} (limit={args.train_limit})", flush=True)
@@ -655,7 +704,8 @@ def train(args) -> None:
     _kw = adapt_training_kwargs(training_kwargs(
         args.out, epochs=args.epochs, max_steps=args.max_steps, precision=precision,
         save_steps=args.save_steps, save_total_limit=args.save_total_limit,
-        seed=args.seed, learning_rate=args.lr),
+        seed=args.seed, learning_rate=args.lr, per_device_bs=args.per_device_bs,
+        grad_accum=args.grad_accum, use_liger=use_liger),
         set(_inspect.signature(TrainingArguments.__init__).parameters))
     targs = TrainingArguments(**_kw)
     callbacks = [c for c in [make_telemetry_callback(args.out)] if c is not None]
@@ -702,6 +752,10 @@ def main():
     ap.add_argument("--no-quant", action="store_true", help="plain fp32 load, no bitsandbytes (CPU tiny-model smoke)")
     ap.add_argument("--precision", default="auto", choices=["auto", "fp16", "bf16", "none"],
                     help="'none' = fp32 both off (CPU tiny-model smoke)")
+    ap.add_argument("--backend", default="auto", choices=["auto", "unsloth", "plain"],
+                    help="auto = unsloth on CUDA, plain on CPU (tiny smoke); liger fallback if unsloth fails")
+    ap.add_argument("--per-device-bs", type=int, default=1)
+    ap.add_argument("--grad-accum", type=int, default=16)
     ap.add_argument("--smoke-test", action="store_true", help="token-free CPU structural check, no downloads")
     ap.add_argument("--preflight-only", action="store_true",
                     help="load tokenizer only, run the fast gate, exit (no weights, no CUDA training)")

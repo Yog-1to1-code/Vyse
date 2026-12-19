@@ -8,8 +8,8 @@ import pytest
 
 from training.train_sft_cuda import (
     ABORT_GRAD_NORM, ABORT_VMRSS_GB, MIN_FREE_GB, PreflightError,
-    SFTTokenDataset, _as_id_list, adapt_training_kwargs, build_example, chat_template_kwargs, collate_check,
-    collate_fn, full_token_audit, lora_config_dict, load_records, preflight, select_precision,
+    SFTTokenDataset, UNSLOTH_MODEL, _as_id_list, adapt_training_kwargs, build_example, chat_template_kwargs, collate_check,
+    collate_fn, full_token_audit, lora_config_dict, load_records, preflight, resolve_backend, select_precision,
     select_records, telemetry_violations, training_kwargs,
 )
 from vyse_mind.inference import build_prompt, chat_template_kwargs as inf_kwargs
@@ -262,6 +262,24 @@ def test_build_example_with_batchencoding_tokenizer():
                 messages, tokenize=tokenize, add_generation_prompt=add_generation_prompt, **kw)}
     ex = build_example(make_record(), DictTok())
     assert ex["n_completion"] > 0
+
+
+def test_resolve_backend():
+    assert resolve_backend("auto", True, False) == "unsloth"
+    assert resolve_backend("auto", False, False) == "plain"
+    assert resolve_backend("auto", True, True) == "plain"   # tiny CPU always plain
+    assert resolve_backend("plain", True, False) == "plain"
+    assert resolve_backend("unsloth", True, False) == "unsloth"
+    assert "bnb-4bit" in UNSLOTH_MODEL
+
+
+def test_training_kwargs_bs_accum_liger_groupbylength():
+    kw = training_kwargs("out", per_device_bs=4, grad_accum=4, use_liger=True)
+    assert kw["per_device_train_batch_size"] == 4 and kw["gradient_accumulation_steps"] == 4
+    assert kw["group_by_length"] is True and kw["use_liger_kernel"] is True
+    kw2 = training_kwargs("out")
+    assert kw2["per_device_train_batch_size"] == 1 and kw2["gradient_accumulation_steps"] == 16
+    assert kw2["use_liger_kernel"] is False
 
 
 def test_training_kwargs_precision_none_cpu():
