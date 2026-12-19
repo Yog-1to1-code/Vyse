@@ -148,14 +148,18 @@ def _load_all(data_dir: Path):
             def _fit192(a):
                 import cv2
                 return cv2.resize(np.asarray(a, np.float32), (192, 128), interpolation=cv2.INTER_AREA)
+            # store SMALL uint8 image (384x256 max) + fp16 linear: full PILs
+            # x4,172 blew RSS past 5GB during load (abort threshold 9GB)
+            _w, _h = pil.size
+            pil_small = pil.resize((384, 256) if _w >= _h else (256, 384))
             out.append({
                 "image": img, "split": split,
                 "prior": prior.get((split, img), np.zeros(15)),
                 "telemetry": None,  # filled by caller (needs messages)
                 "messages": r["messages"],
-                "lin_in": _fit192(lin_in),
-                "lin_tgt": _fit192(tgt) if tgt is not None else None,
-                "pil": pil,
+                "lin_in": _fit192(lin_in).astype(np.float16),
+                "lin_tgt": _fit192(tgt).astype(np.float16) if tgt is not None else None,
+                "img_u8": np.asarray(pil_small),
             })
     return out
 
@@ -284,10 +288,8 @@ def main():
                     chunk = recs[s:s + 16]
                     pilims = []
                     for r in chunk:
-                        im = r["pil"]
-                        w, h = im.size
-                        im = im.resize((384, 256) if w >= h else (256, 384))
-                        pilims.append(im)
+                        from PIL import Image as _PILImage
+                        pilims.append(_PILImage.fromarray(r["img_u8"]))
                     inp = proc.image_processor(images=pilims, return_tensors="pt")
                     pv = inp["pixel_values"].to(dev)
                     thw = inp["image_grid_thw"].to(dev)
@@ -369,9 +371,10 @@ def main():
                 return self.out(self.head(torch.cat([f, tele, prior], dim=-1)))
 
         def mn_input(rows_slice):
+            from PIL import Image as _PILImage
             imgs = []
             for r in rows_slice:
-                im = r["pil"].resize((256, 256))
+                im = _PILImage.fromarray(r["img_u8"]).resize((256, 256))
                 arr = np.asarray(im, dtype=np.float32) / 255.0
                 arr = (arr - np.array([0.485, 0.456, 0.406])) / np.array([0.229, 0.224, 0.225])
                 imgs.append(torch.tensor(arr.transpose(2, 0, 1)))
