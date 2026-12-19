@@ -138,3 +138,7 @@ def test_span_cross_entropy_equivalence():
                            labels[:, 1:].reshape(-1), ignore_index=-100)
     span = span_cross_entropy(hidden, labels, W)
     assert abs(float(full) - float(span)) < 1e-5
+    n_tok = int((labels[:, 1:] != -100).sum())
+    total = span_cross_entropy(hidden, labels, W, reduction="sum")
+    assert abs(float(total) - float(full) * n_tok) < 1e-3
+    assert abs(float(total / 16) * 16 / n_tok - float(span)) < 1e-5  # num_items contract

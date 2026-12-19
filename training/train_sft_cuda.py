@@ -108,7 +108,7 @@ class LengthGroupedBatchSampler:
         return iter(batches)
 
 
-def span_cross_entropy(hidden, labels, weight, bias=None):
+def span_cross_entropy(hidden, labels, weight, bias=None, reduction: str = "mean"):
     """Completion-span lm_head loss: shift hidden/labels, select only
     positions whose label != -100, apply lm_head ONLY there (never
     materializes full-sequence 151k-vocab logits for prompt tokens).
@@ -122,7 +122,7 @@ def span_cross_entropy(hidden, labels, weight, bias=None):
     logits = sel @ weight.t()
     if bias is not None:
         logits = logits + bias
-    return F.cross_entropy(logits.float(), shift_labels[mask])
+    return F.cross_entropy(logits.float(), shift_labels[mask], reduction=reduction)
 
 
 def training_kwargs(out_dir, epochs: float = 2.0, max_steps: int = 0,
@@ -804,7 +804,15 @@ def train(args) -> None:
                 out = transformer(input_ids=inputs["input_ids"],
                                   attention_mask=inputs.get("attention_mask"))
                 hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
-                loss = span_cross_entropy(hidden, labels, lm_head.weight, getattr(lm_head, "bias", None))
+                if num_items_in_batch is not None:
+                    # transformers 5.x contract: return token-sum / num_items_in_batch
+                    # (summed across accumulation micro-batches by Trainer)
+                    total = span_cross_entropy(hidden, labels, lm_head.weight,
+                                               getattr(lm_head, "bias", None), reduction="sum")
+                    loss = total / num_items_in_batch
+                else:
+                    loss = span_cross_entropy(hidden, labels, lm_head.weight,
+                                              getattr(lm_head, "bias", None))
                 return (loss, out) if return_outputs else loss
         trainer_cls = _FastTrainer
     trainer = trainer_cls(model=model, args=targs, train_dataset=train_ds, eval_dataset=eval_ds,
