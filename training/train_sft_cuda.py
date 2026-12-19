@@ -354,15 +354,25 @@ def select_records(records, limit: int = 0, include_longest: bool = True) -> lis
     return [records[i] for i in sorted(idx)]
 
 
+def validate_completion(record: dict, text: str) -> None:
+    """Validate an assistant completion in v7 (3-block) or v8 (bare ops JSON)
+    form, dispatched by record['format'] with content sniffing fallback."""
+    from vyse_mind.schema import parse_mind_response, parse_v8_response
+    fmt = record.get("format")
+    if fmt == "v8" or (fmt is None and str(text).lstrip().startswith(("[", "{"))):
+        parse_v8_response(text)
+    else:
+        parse_mind_response(text)
+
+
 def validate_records(records, name: str) -> None:
     """Structural + schema validation of every record (token-free)."""
-    from vyse_mind.schema import parse_mind_response
     for i, r in enumerate(records):
         msgs = r.get("messages") or []
         roles = [m.get("role") for m in msgs]
         if roles != ["system", "user", "assistant"]:
             raise PreflightError(f"{name}[{i}] bad message roles {roles} (want system/user/assistant)")
-        parse_mind_response(msgs[-1]["content"])  # raises ValueError on invalid plan
+        validate_completion(r, msgs[-1]["content"])  # raises ValueError on invalid plan
 
 
 def preflight(data_path, val_path, out_dir, tokenizer=None, max_len: int = MAX_LEN_DEFAULT,
@@ -472,14 +482,13 @@ def full_token_audit(split_records: dict, tokenizer, max_len: int = MAX_LEN_DEFA
 
 def collate_check(records: list[dict], max_len: int = MAX_LEN_DEFAULT) -> dict:
     """Token-free structural check: every record has system/user/assistant
-    messages ending in a valid 3-block plan (template traces use [] ops)."""
-    from vyse_mind.schema import parse_mind_response
+    messages ending in a valid plan (v7 3-block or v8 bare ops JSON)."""
     ok = 0
     for r in records:
         msgs = r.get("messages") or []
         assert [m.get("role") for m in msgs] == ["system", "user", "assistant"], \
             "record messages must be [system, user, assistant]"
-        parse_mind_response(msgs[-1]["content"])
+        validate_completion(r, msgs[-1]["content"])
         if r.get("completion") and r["completion"] != msgs[-1]["content"]:
             raise AssertionError("record['completion'] disagrees with messages[-1]")
         ok += 1

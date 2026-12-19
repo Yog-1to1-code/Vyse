@@ -8,7 +8,7 @@ import pytest
 
 from training.train_sft_cuda import (
     ABORT_GRAD_NORM, ABORT_VMRSS_GB, MIN_FREE_GB, PreflightError,
-    SFTTokenDataset, UNSLOTH_MODEL, _as_id_list, adapt_training_kwargs, build_example, chat_template_kwargs, collate_check,
+    SFTTokenDataset, UNSLOTH_MODEL, _as_id_list, adapt_training_kwargs, build_example, chat_template_kwargs, collate_check, validate_records,
     collate_fn, full_token_audit, lora_config_dict, load_records, preflight, resolve_backend, select_precision,
     select_records, telemetry_violations, training_kwargs,
 )

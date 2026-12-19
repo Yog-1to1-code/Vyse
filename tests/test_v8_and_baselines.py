@@ -7,7 +7,7 @@ from training.eval_baselines import (
     FEATURE_NAMES, _median_plan, candidate_stats, fit_regressor, numeric_features, op_frequency,
     regressor_ops, regressor_predict, ridge_fit, ridge_predict, targets_matrix,
 )
-from training.train_sft_cuda import LengthGroupedBatchSampler, span_cross_entropy
+from training.train_sft_cuda import LengthGroupedBatchSampler, span_cross_entropy, validate_records
 from vyse_eye.compiler import downsample_photo_ir_grid
 from vyse_mind.inference import build_prompt, v8_header
 from vyse_mind.schema import ops_from_v8, ops_to_v8, ops_to_v8_text, parse_v8_response
@@ -103,6 +103,12 @@ def test_candidate_stats_and_regressor_fallback():
     Y = np.random.default_rng(1).normal(size=(30, 10)) * 0.1
     fitted = fit_regressor(X, Y)  # histgb on Colab, ridge locally without sklearn
     assert regressor_predict(fitted, X).shape == (30, 10)
+
+
+def test_validate_records_accepts_v8():
+    rec = {"image": "a.jpg", "intent": "[AUTO]", "edit_ops": OPS, "photo_ir": _grid12()}
+    chat = to_chat_record_v8(rec, v8_header(4), grid="4x4")
+    validate_records([chat], "v8test")  # must not raise (bare JSON assistant)
 
 
 def test_length_grouped_sampler():
