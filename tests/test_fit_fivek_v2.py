@@ -63,7 +63,7 @@ def test_module_importable_without_torch():
 def test_export_sft_from_shards(tmp_path):
     _write_shards(tmp_path)
     counts = fit.export_sft(str(tmp_path))
-    assert counts == {"train": 1, "val": 1, "skipped_invalid": 1}
+    assert counts == {"train": 1, "val": 1, "skipped_invalid": 1, "format": "v7"}
     train = [json.loads(l) for l in (tmp_path / "dataset_train.jsonl").read_text().splitlines()]
     val = [json.loads(l) for l in (tmp_path / "dataset_val.jsonl").read_text().splitlines()]
     assert len(train) == 1 and len(val) == 1
