@@ -132,6 +132,35 @@ def compact_photo_ir_text(text: str) -> str:
     return "\n".join(out)
 
 
+def downsample_photo_ir_grid(text: str, out_rows: int = 4, out_cols: int = 4) -> str:
+    """Aggregate a 12x12 LLABF grid block (60-char rows) to out_rows x out_cols
+    by block-mean (LL/A/B/F per token, rounded). Non-grid lines unchanged;
+    already-small grids returned as-is. Used by v8 export and inference so
+    both see byte-identical Photo-IR."""
+    lines = str(text or "").splitlines()
+    grid_idx = [i for i, l in enumerate(lines) if len(l.strip()) == 60 and l.strip().isalnum()]
+    if len(grid_idx) != 12:
+        return text
+    toks = [[lines[i].strip()[c * 5:(c + 1) * 5] for c in range(12)] for i in grid_idx]
+    if 12 % out_rows or 12 % out_cols:
+        raise ValueError(f"grid {out_rows}x{out_cols} must divide 12x12")
+    br, bc = 12 // out_rows, 12 // out_cols
+    new_rows = []
+    for r in range(out_rows):
+        row = ""
+        for c in range(out_cols):
+            cell = [toks[r * br + dr][c * bc + dc] for dr in range(br) for dc in range(bc)]
+            ll = round(sum(int(t[:2]) for t in cell) / len(cell))
+            a = round(sum(int(t[2]) for t in cell) / len(cell))
+            b = round(sum(int(t[3]) for t in cell) / len(cell))
+            f = round(sum(int(t[4]) for t in cell) / len(cell))
+            row += f"{max(0, min(99, ll)):02d}{max(0, min(9, a))}{max(0, min(9, b))}{max(0, min(9, f))}"
+        new_rows.append(row)
+    first = grid_idx[0]
+    kept = [l for j, l in enumerate(lines) if j not in set(grid_idx)]
+    return "\n".join(kept[:first] + new_rows + kept[first:])
+
+
 def compile_photo_ir(srgb: np.ndarray, analysis_max_dim: int = ANALYSIS_MAX_DIM, format: str = "v2",
                      _analysis=None) -> PhotoIR:
     h0, w0 = srgb.shape[:2]

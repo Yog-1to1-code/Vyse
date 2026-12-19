@@ -82,11 +82,55 @@ def resolve_backend(backend: str, cuda_available: bool, no_quant: bool) -> str:
     return "unsloth" if cuda_available else "plain"
 
 
+class LengthGroupedBatchSampler:
+    """Length-sorted micro-batches with batch-level shuffle (zero padding
+    waste without transformers' group_by_length): sort indices by token
+    length desc, chunk into batches of batch_size, shuffle batch order
+    per epoch (set_epoch). Pure python — unit-testable without torch."""
+
+    def __init__(self, lengths, batch_size: int = 4, seed: int = 42):
+        self.lengths = list(lengths)
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int):
+        self.epoch = int(epoch)
+
+    def __len__(self):
+        return -(-len(self.lengths) // self.batch_size)
+
+    def __iter__(self):
+        import random
+        order = sorted(range(len(self.lengths)), key=lambda i: -self.lengths[i])
+        batches = [order[i:i + self.batch_size] for i in range(0, len(order), self.batch_size)]
+        random.Random(self.seed + self.epoch).shuffle(batches)
+        return iter(batches)
+
+
+def span_cross_entropy(hidden, labels, weight, bias=None):
+    """Completion-span lm_head loss: shift hidden/labels, select only
+    positions whose label != -100, apply lm_head ONLY there (never
+    materializes full-sequence 151k-vocab logits for prompt tokens).
+    Numerically equal to full CE masked to the same positions."""
+    import torch
+    import torch.nn.functional as F
+    shift_hidden = hidden[:, :-1]
+    shift_labels = labels[:, 1:]
+    mask = shift_labels != -100
+    sel = shift_hidden[mask]
+    logits = sel @ weight.t()
+    if bias is not None:
+        logits = logits + bias
+    return F.cross_entropy(logits.float(), shift_labels[mask])
+
+
 def training_kwargs(out_dir, epochs: float = 2.0, max_steps: int = 0,
                     precision: str = "fp16", save_steps: int = 50,
                     save_total_limit: int = 3, seed: int = 42,
                     learning_rate: float = 1e-4, per_device_bs: int = 1,
-                    grad_accum: int = 16, use_liger: bool = False) -> dict:
+                    grad_accum: int = 16, use_liger: bool = False,
+                    grad_ckpt: bool = True, optim: str = "paged_adamw_8bit") -> dict:
     """TrainingArguments kwargs (pure dict; applied in train())."""
     kw = dict(
         output_dir=str(out_dir),
@@ -110,9 +154,9 @@ def training_kwargs(out_dir, epochs: float = 2.0, max_steps: int = 0,
         greater_is_best=False,
         bf16=(precision == "bf16"),
         fp16=(precision == "fp16"),
-        gradient_checkpointing=True,
+        gradient_checkpointing=bool(grad_ckpt),
         gradient_checkpointing_kwargs={"use_reentrant": False},
-        optim="paged_adamw_8bit",
+        optim=optim,
         report_to=[],
         seed=int(seed),
         data_seed=int(seed),
@@ -630,9 +674,10 @@ def train(args) -> None:
                                expect_val=args.expect_val), indent=2), flush=True)
 
     def _load(attn):
-        if args.no_quant:  # CPU tiny-model path: plain fp32, no bitsandbytes
+        if args.no_quant:  # plain path (CPU tiny fp32, or Qwen3-1.7B fp16): no bitsandbytes
+            dt = torch.float16 if getattr(args, "dtype", "auto") == "fp16" else torch.float32
             return AutoModelForCausalLM.from_pretrained(
-                base_model, torch_dtype=torch.float32, attn_implementation=attn)
+                base_model, torch_dtype=dt, attn_implementation=attn)
         bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                                  bnb_4bit_compute_dtype=torch.bfloat16 if use_bf16 else torch.float16,
                                  bnb_4bit_use_double_quant=True)
@@ -676,9 +721,11 @@ def train(args) -> None:
             model = _load("eager")
         model.config.use_cache = False
         if args.no_quant:
-            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            if not getattr(args, "no_grad_ckpt", False):
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         else:
-            model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+            model = prepare_model_for_kbit_training(
+                model, use_gradient_checkpointing=not getattr(args, "no_grad_ckpt", False))
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
         if resume["resume_from_checkpoint"]:
@@ -707,7 +754,9 @@ def train(args) -> None:
         args.out, epochs=args.epochs, max_steps=args.max_steps, precision=precision,
         save_steps=args.save_steps, save_total_limit=args.save_total_limit,
         seed=args.seed, learning_rate=args.lr, per_device_bs=args.per_device_bs,
-        grad_accum=args.grad_accum, use_liger=use_liger),
+        grad_accum=args.grad_accum, use_liger=use_liger,
+        grad_ckpt=not getattr(args, "no_grad_ckpt", False),
+        optim=getattr(args, "optim", "paged_adamw_8bit")),
         set(_inspect.signature(TrainingArguments.__init__).parameters))
     targs = TrainingArguments(**_kw)
     callbacks = [c for c in [make_telemetry_callback(args.out)] if c is not None]
@@ -720,10 +769,39 @@ def train(args) -> None:
     trainer_kw = {}
     if peft_cfg is not None and "peft_config" in _inspect.signature(Trainer.__init__).parameters:
         trainer_kw["peft_config"] = peft_cfg
-    trainer = Trainer(model=model, args=targs, train_dataset=train_ds, eval_dataset=eval_ds,
-                      processing_class=tok,
-                      data_collator=lambda b: collate_fn(b, pad_id), callbacks=callbacks,
-                      **trainer_kw)
+    trainer_cls = Trainer
+    if getattr(args, "length_sorted", False) or getattr(args, "span_lm_head", False):
+        class _FastTrainer(Trainer):
+            def _get_train_dataloader(self):
+                if getattr(args, "length_sorted", False):
+                    from torch.utils.data import DataLoader
+                    lengths = [len(e["input_ids"]) for e in self.train_dataset.examples]
+                    sampler = LengthGroupedBatchSampler(lengths, args.per_device_bs, args.seed)
+                    return DataLoader(self.train_dataset, batch_sampler=sampler,
+                                      collate_fn=lambda b: collate_fn(b, pad_id), num_workers=0)
+                return super()._get_train_dataloader()
+
+            def compute_loss(self, model_, inputs, return_outputs=False, num_items_in_batch=None):
+                if not getattr(args, "span_lm_head", False):
+                    return super().compute_loss(model_, inputs, return_outputs=return_outputs,
+                                                num_items_in_batch=num_items_in_batch)
+                labels = inputs.get("labels")
+                m = model_.get_base_model() if hasattr(model_, "get_base_model") else model_
+                transformer = getattr(m, "model", None)
+                lm_head = getattr(m, "lm_head", None)
+                if transformer is None or lm_head is None or labels is None:
+                    return super().compute_loss(model_, inputs, return_outputs=return_outputs,
+                                                num_items_in_batch=num_items_in_batch)
+                out = transformer(input_ids=inputs["input_ids"],
+                                  attention_mask=inputs.get("attention_mask"))
+                hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+                loss = span_cross_entropy(hidden, labels, lm_head.weight, getattr(lm_head, "bias", None))
+                return (loss, out) if return_outputs else loss
+        trainer_cls = _FastTrainer
+    trainer = trainer_cls(model=model, args=targs, train_dataset=train_ds, eval_dataset=eval_ds,
+                          processing_class=tok,
+                          data_collator=lambda b: collate_fn(b, pad_id), callbacks=callbacks,
+                          **trainer_kw)
     trainer.train(resume_from_checkpoint=resume["resume_from_checkpoint"] or False)
     trainer.save_model(args.out)
     tok.save_pretrained(args.out)
@@ -757,6 +835,15 @@ def main():
     ap.add_argument("--backend", default="auto", choices=["auto", "unsloth", "plain"],
                     help="auto = unsloth on CUDA, plain on CPU (tiny smoke); liger fallback if unsloth fails")
     ap.add_argument("--liger", action="store_true", help="use_liger_kernel=True (plain path bench/full run)")
+    ap.add_argument("--dtype", default="auto", choices=["auto", "fp16", "fp32"],
+                    help="plain (no-quant) load dtype; fp16 for Qwen3-1.7B path")
+    ap.add_argument("--optim", default="paged_adamw_8bit",
+                    choices=["paged_adamw_8bit", "adamw_torch_fused", "adamw_torch"])
+    ap.add_argument("--no-grad-ckpt", action="store_true", help="disable gradient checkpointing (1.7B path)")
+    ap.add_argument("--length-sorted", action="store_true",
+                    help="length-grouped batch sampler (zero padding waste at bs>1)")
+    ap.add_argument("--span-lm-head", action="store_true",
+                    help="apply lm_head only on completion-span hidden states (no full-seq logits)")
     ap.add_argument("--per-device-bs", type=int, default=1)
     ap.add_argument("--grad-accum", type=int, default=16)
     ap.add_argument("--smoke-test", action="store_true", help="token-free CPU structural check, no downloads")

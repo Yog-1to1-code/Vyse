@@ -1258,17 +1258,21 @@ def _load_shards(out):
     return recs
 
 
-def export_sft(out) -> dict:
-    """Post-pass: kept shard records -> dataset_train.jsonl / dataset_val.jsonl
-    in SFT chat format (build_dataset.to_chat_record; every plan validated
-    against vyse_mind/schema.py — invalid records are skipped and counted).
-    Uses the fitter's stored grounded vision/critique traces (not templates)
-    and V7-compact Photo-IR text (idempotent on already-compact records)."""
-    from training.build_dataset import READ_GUIDE, to_chat_record
+def export_sft(out, format: str = "v7", v8_grid: str = "4x4") -> dict:
+    """Post-pass: kept shard records -> dataset_{train,val}.jsonl (v7, default:
+    full READ_GUIDE + grounded vision/critique + <edit_ops>, 12x12 grid) or
+    dataset_{train,val}_v8.jsonl (format='v8': compact header, bare ops JSON,
+    grid per v8_grid). Every plan validated against vyse_mind/schema.py —
+    invalid records are skipped and counted. Regenerates from committed
+    shards only — never re-fits."""
+    from training.build_dataset import READ_GUIDE, to_chat_record, to_chat_record_v8
     from vyse_eye.compiler import compact_photo_ir_text
+    from vyse_mind.inference import v8_header
     guide = READ_GUIDE.read_text()
-    counts = {"train": 0, "val": 0, "skipped_invalid": 0}
-    writers = {s: open(os.path.join(out, f"dataset_{s}.jsonl"), "w") for s in ("train", "val")}
+    suffix = "_v8" if format == "v8" else ""
+    header = v8_header(4 if v8_grid == "4x4" else 12)
+    counts = {"train": 0, "val": 0, "skipped_invalid": 0, "format": format}
+    writers = {s: open(os.path.join(out, f"dataset_{s}{suffix}.jsonl"), "w") for s in ("train", "val")}
     try:
         for rec in _load_shards(out):
             if not rec.get("keep") or "ops" not in rec:
@@ -1281,7 +1285,8 @@ def export_sft(out) -> dict:
             if rec.get("vision") and rec.get("critique"):
                 traces[str(rec.get("id"))] = {"vision": rec["vision"], "critique": rec["critique"]}
             try:
-                chat = to_chat_record(chat_rec, traces, guide)
+                chat = (to_chat_record_v8(chat_rec, header, grid=v8_grid) if format == "v8"
+                        else to_chat_record(chat_rec, traces, guide))
             except Exception:
                 counts["skipped_invalid"] += 1
                 continue
@@ -2061,7 +2066,8 @@ def run_shard_driver(a, descs, staging_dir):
     print_summary(final_out)
     print_gate(final_out)
     if getattr(a, "export_sft", True):
-        counts = export_sft(final_out)
+        counts = export_sft(final_out, format=getattr(a, "format", "v7"),
+                            v8_grid=getattr(a, "v8_grid", "4x4"))
         print(f"SFT export: {counts} -> {final_out}/dataset_train.jsonl + dataset_val.jsonl")
 
 
@@ -2101,7 +2107,8 @@ def _run_legacy_stream(a):
     if dropped: write_shard(a.out, n_shard, dropped)
     print_summary(a.out)
     if getattr(a, "export_sft", True):
-        counts = export_sft(a.out)
+        counts = export_sft(a.out, format=getattr(a, "format", "v7"),
+                            v8_grid=getattr(a, "v8_grid", "4x4"))
         print(f"SFT export: {counts} -> {a.out}/dataset_train.jsonl + dataset_val.jsonl")
 
 
@@ -2338,6 +2345,9 @@ if __name__ == "__main__":
     ap.add_argument("--export-sft", dest="export_sft", action="store_true", default=True,
                     help="after fitting, export dataset_train/val.jsonl from kept shards (default on)")
     ap.add_argument("--no-export-sft", dest="export_sft", action="store_false")
+    ap.add_argument("--format", choices=["v7", "v8"], default="v7",
+                    help="SFT export format (v8: compact header + bare ops JSON; v7 preserved for LoRA 2)")
+    ap.add_argument("--v8-grid", choices=["4x4", "12x12"], default="4x4")
     A = ap.parse_args()
     if A.profile == "vision" and _HAVE_TORCH:
         W2["grade"] = W1["grade"] = .04

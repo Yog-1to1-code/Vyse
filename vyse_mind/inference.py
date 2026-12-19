@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from vyse_mind.schema import EditPlan, parse_mind_response
+from vyse_mind.schema import EditPlan, parse_mind_response, parse_v8_response
 
 _GUIDE = Path(__file__).with_name("read_guide.md")
 MODEL_ID = "Qwen/Qwen3-4B-Instruct-2507"  # 4-bit MLX/GGUF builds are picked at load time
@@ -21,7 +21,28 @@ def read_guide() -> str:
     return _GUIDE.read_text()
 
 
-def build_prompt(photo_ir: str, intent: str = "[AUTO]") -> list[dict]:
+def v8_header(grid_cols: int = 4) -> str:
+    """Compact v8 system header (~40-50 tokens) replacing the 740-token
+    READ_GUIDE for LoRA-1. Single source of truth: v8 export and inference
+    both call this, so train/inference parity cannot drift."""
+    cols = "ABCD"[:grid_cols] if grid_cols <= 4 else "A-L"
+    return (f"Vyse-Mind v8 (vyse-v2): read Photo-IR, output ONLY a compact edit_ops "
+            f"JSON array, no prose. Ops in order: exposure, oklab_wb, tone_curve, "
+            f"hsl_shift, grade, local, clarity_grain, vignette; schema-v2.0 keys/ranges. "
+            f"Grid {grid_cols}x{grid_cols} LLABF top-down cols {cols}.")
+
+
+def build_prompt(photo_ir: str, intent: str = "[AUTO]", format: str = "v7") -> list[dict]:
+    """format='v7': full READ_GUIDE + 12x12 Photo-IR (default, unchanged).
+    format='v8': compact header + same Photo-IR downsampled to 4x4 (if 12x12),
+    completions are bare edit_ops JSON (see parse_v8_response)."""
+    if format == "v8":
+        from vyse_eye.compiler import downsample_photo_ir_grid
+        ir = downsample_photo_ir_grid(photo_ir, 4, 4)
+        return [
+            {"role": "system", "content": v8_header(4)},
+            {"role": "user", "content": f"Intent: {intent}\n\n{ir}"},
+        ]
     return [
         {"role": "system", "content": read_guide()},
         {"role": "user", "content": f"Intent: {intent}\n\n{photo_ir}"},
@@ -29,16 +50,17 @@ def build_prompt(photo_ir: str, intent: str = "[AUTO]") -> list[dict]:
 
 
 def generate(photo_ir: str, intent: str = "[AUTO]", *, backend: str = "auto",
-             adapter_path: str | None = None, max_tokens: int = 1024) -> EditPlan:
+             adapter_path: str | None = None, max_tokens: int = 1024,
+             format: str = "v7") -> EditPlan:
     """Generate + parse a plan via a locally installed backend.
 
     backend='auto' tries PEFT adapter (if adapter_path given), MLX-LM, then
     llama.cpp GGUF. PEFT path loads our Colab/Kaggle-trained HF LoRA adapter
     (transformers+peft; CUDA/MPS/CPU). GGUF path expects a merged conversion
     (see notebooks/03). No backend -> RuntimeError (never fake output)."""
-    messages = build_prompt(photo_ir, intent)
+    messages = build_prompt(photo_ir, intent, format=format)
     text = _run_backend(messages, backend, adapter_path, max_tokens)
-    return parse_mind_response(text)
+    return parse_v8_response(text) if format == "v8" else parse_mind_response(text)
 
 
 def _extract_input_ids(enc):
@@ -61,10 +83,12 @@ def chat_template_kwargs(tok) -> dict:
 
 
 def generate_peft(photo_ir: str, intent: str = "[AUTO]", *, adapter_path: str,
-                  base_model: str = MODEL_ID, max_tokens: int = 1024) -> EditPlan:
+                  base_model: str = MODEL_ID, max_tokens: int = 1024,
+                  format: str = "v7") -> EditPlan:
     """Load a trained HF PEFT LoRA adapter (from Colab/Kaggle) and generate a plan."""
-    messages = build_prompt(photo_ir, intent)
-    return parse_mind_response(_run_peft(messages, adapter_path, base_model, max_tokens))
+    messages = build_prompt(photo_ir, intent, format=format)
+    text = _run_peft(messages, adapter_path, base_model, max_tokens)
+    return parse_v8_response(text) if format == "v8" else parse_mind_response(text)
 
 
 def _run_peft(messages, adapter_path, base_model, max_tokens) -> str:
@@ -143,5 +167,5 @@ def _run_backend(messages, backend, adapter_path, max_tokens) -> str:
     )
 
 
-__all__ = ["MODEL_ID", "read_guide", "build_prompt", "chat_template_kwargs",
+__all__ = ["MODEL_ID", "read_guide", "build_prompt", "chat_template_kwargs", "v8_header",
            "generate", "generate_peft"]

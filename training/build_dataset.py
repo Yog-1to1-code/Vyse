@@ -60,6 +60,30 @@ def to_chat_record(rec: dict, traces: dict, guide_text: str) -> dict:
     }
 
 
+def to_chat_record_v8(rec: dict, header_text: str, grid: str = "4x4") -> dict:
+    """v8 record: compact header system, (optionally downsampled) Photo-IR
+    user, bare edit_ops JSON assistant (no vision/critique prose)."""
+    from vyse_eye.compiler import compact_photo_ir_text, downsample_photo_ir_grid
+    from vyse_mind.schema import ops_from_v8, ops_to_v8_text
+    ir = compact_photo_ir_text(rec.get("photo_ir", ""))
+    if grid == "4x4":
+        ir = downsample_photo_ir_grid(ir, 4, 4)
+    completion = ops_to_v8_text(rec["edit_ops"])
+    ops = [o.model_dump(by_alias=True, exclude_none=True) for o in ops_from_v8(completion)]
+    user = f"Intent: {rec['intent']}\n\n{ir}"
+    return {
+        "image": rec.get("image"), "intent": rec["intent"], "edit_ops": ops,
+        "format": "v8", "trace_source": "v8-compact",
+        "messages": [
+            {"role": "system", "content": header_text},
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": completion},
+        ],
+        "prompt": f"{header_text}\n\n{user}\n",
+        "completion": completion,
+    }
+
+
 def load_traces(path: str | None) -> dict:
     if not path:
         return {}

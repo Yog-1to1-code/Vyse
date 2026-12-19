@@ -277,6 +277,100 @@ def parse_mind_response(text: str) -> EditPlan:
                     edit_ops=[EditOp(**o) for o in raw_ops])
 
 
+# --------------------------------------------------------------------------- #
+# v8 compact form (LoRA-1 token surgery): bare edit_ops JSON, canonical key
+# order, identity/zero ops omitted, no <vision>/<critique> prose.
+# Deterministic round-trip: ops_from_v8(ops_to_v8_text(ops)) == ops_to_v8(ops)
+# (as EditOp list). V7 3-block format remains the default elsewhere.
+# --------------------------------------------------------------------------- #
+OP_ORDER = ["exposure", "oklab_wb", "tone_curve", "hsl_shift", "grade", "local",
+            "clarity_grain", "vignette"]
+_OP_KEYS = {
+    "exposure": ["op", "scope", "ev"],
+    "oklab_wb": ["op", "scope", "delta_a", "delta_b"],
+    "tone_curve": ["op", "scope", "contrast", "shadows", "highlights", "matte"],
+    "hsl_shift": ["op", "scope", "bands"],
+    "grade": ["op", "scope", "sh", "mid", "hi", "bal"],
+    "local": ["op", "scope", "ev", "shape", "range"],
+    "clarity_grain": ["op", "scope", "micro_contrast", "grain_sigma", "grain_seed"],
+    "vignette": ["op", "scope", "ev"],
+}
+_BAND_ORDER = ["all", "red", "orange", "yellow", "green", "cyan", "blue", "purple", "magenta"]
+
+
+def _is_identity_op(d: dict) -> bool:
+    op = d.get("op")
+    if op == "exposure" or op == "vignette":
+        return float(d.get("ev", 0.0)) == 0.0
+    if op == "oklab_wb":
+        return float(d.get("delta_a", 0.0)) == 0.0 and float(d.get("delta_b", 0.0)) == 0.0
+    if op == "tone_curve":
+        return all(float(d.get(k, 0.0)) == 0.0 for k in ("contrast", "shadows", "highlights", "matte"))
+    if op == "clarity_grain":
+        return float(d.get("micro_contrast", 0.0)) == 0.0 and float(d.get("grain_sigma", 0.0)) == 0.0
+    if op == "hsl_shift":
+        return not d.get("bands")
+    if op == "grade":
+        return float(d.get("bal", 0.0)) == 0.0 and not any(d.get(k) for k in ("sh", "mid", "hi"))
+    return False  # local: shape carries meaning even at ev=0
+
+
+def ops_to_v8(ops) -> list[dict]:
+    """Quantized ops -> canonical v8 dicts (key order fixed, identity ops and
+    zero hsl bands/grade points dropped, ops in canonical pipeline order)."""
+    out = []
+    for d in quantize_ops(ops):
+        d = dict(d)
+        if d.get("op") == "hsl_shift":
+            bands = [b for b in (d.get("bands") or [])
+                     if not (float(b.get("h", 0)) == 0.0 and float(b.get("s", 0)) == 0.0
+                             and float(b.get("l", 0)) == 0.0)]
+            bands.sort(key=lambda b: _BAND_ORDER.index(b["band"]) if b["band"] in _BAND_ORDER else 99)
+            d["bands"] = bands
+        if d.get("op") == "grade":
+            for k in ("sh", "mid", "hi"):
+                p = d.get(k)
+                if p and float(p.get("c", 0.0)) == 0.0:
+                    d.pop(k, None)
+        if _is_identity_op(d):
+            continue
+        ordered = {k: d[k] for k in _OP_KEYS.get(d["op"], ["op"]) if k in d and d[k] not in (None, "global")}
+        if d.get("scope", "global") != "global":
+            ordered["scope"] = d["scope"]
+            ordered = {k: ordered[k] for k in _OP_KEYS.get(d["op"], ["op"]) if k in ordered}
+        out.append(ordered)
+    out.sort(key=lambda d: OP_ORDER.index(d["op"]) if d["op"] in OP_ORDER else 99)
+    return out
+
+
+def ops_to_v8_text(ops) -> str:
+    return json.dumps(ops_to_v8(ops), separators=(",", ":"))
+
+
+def ops_from_v8(text: str) -> list[EditOp]:
+    """Parse v8 completion: bare JSON array, {'edit_ops': [...]}, or the
+    legacy <edit_ops>...</edit_ops> wrapper. Schema-validated strictly."""
+    t = str(text or "").strip()
+    m = re.search(r"<edit_ops>(.*?)</edit_ops>", t, re.DOTALL | re.IGNORECASE)
+    if m:
+        t = m.group(1).strip()
+    raw = json.loads(t)
+    if isinstance(raw, dict):
+        raw = raw.get("edit_ops")
+    if not isinstance(raw, list):
+        raise ValueError("v8 completion must be a JSON array of ops")
+    return [EditOp(**o) for o in raw]
+
+
+def parse_v8_response(text: str) -> EditPlan:
+    """v8 has no prose blocks; vision/critique are deterministic templates
+    synthesized from the ops (served at inference, never trained)."""
+    ops = ops_from_v8(text)
+    kinds = ", ".join(o.op for o in ops) or "no-op"
+    return EditPlan(vision=f"Apply {kinds}.", critique="", edit_ops=ops)
+
+
 __all__ = ["SCHEMA_VERSION", "EditOp", "EditPlan", "GradePoint", "HslBand", "HSL_BAND_CENTERS",
-           "LocalRange", "LocalShape", "parse_mind_response", "quantize_ops", "OpName",
-           "SemTarget", "HslBandName"]
+           "LocalRange", "LocalShape", "parse_mind_response", "parse_v8_response",
+           "ops_to_v8", "ops_to_v8_text", "ops_from_v8", "OP_ORDER",
+           "quantize_ops", "OpName", "SemTarget", "HslBandName"]
