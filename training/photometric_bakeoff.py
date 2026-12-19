@@ -269,10 +269,21 @@ def main():
             cache = torch.load(feats_path, map_location="cpu", weights_only=True)
             feat_map = cache["feats"]
         else:
-            from transformers import AutoModelForCausalLM, AutoProcessor
+            from transformers import AutoProcessor
             proc = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-2B-Instruct")
-            vl = AutoModelForCausalLM.from_pretrained(
-                "Qwen/Qwen3-VL-2B-Instruct", torch_dtype=torch.float16, device_map="auto").eval()
+            vl = None
+            for cls_name in ("AutoModelForImageTextToText", "Qwen3VLForConditionalGeneration", "AutoModel"):
+                try:
+                    import transformers as _tf
+                    cls = getattr(_tf, cls_name)
+                    vl = cls.from_pretrained("Qwen/Qwen3-VL-2B-Instruct",
+                                             torch_dtype=torch.float16, device_map="auto").eval()
+                    print(f"VL loaded via {cls_name}", flush=True)
+                    break
+                except Exception as exc:
+                    print(f"{cls_name} failed: {type(exc).__name__}: {exc}", flush=True)
+            if vl is None:
+                raise RuntimeError("could not load Qwen3-VL-2B with any AutoModel class")
             vision = None
             for cand in (getattr(getattr(vl, "model", None), "visual", None),
                          getattr(vl, "visual", None)):
