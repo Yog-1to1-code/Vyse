@@ -347,14 +347,26 @@ def ops_to_v8_text(ops) -> str:
     return json.dumps(ops_to_v8(ops), separators=(",", ":"))
 
 
+def strip_think(text: str) -> str:
+    """Remove <think>...</think> leakage (thinking-mode guard) so bare-JSON
+    parsing sees only the final answer. No-op when no think tags present."""
+    return re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL | re.IGNORECASE).strip()
+
+
 def ops_from_v8(text: str) -> list[EditOp]:
     """Parse v8 completion: bare JSON array, {'edit_ops': [...]}, or the
     legacy <edit_ops>...</edit_ops> wrapper. Schema-validated strictly."""
-    t = str(text or "").strip()
+    t = strip_think(text)
     m = re.search(r"<edit_ops>(.*?)</edit_ops>", t, re.DOTALL | re.IGNORECASE)
     if m:
         t = m.group(1).strip()
-    raw = json.loads(t)
+    try:
+        raw = json.loads(t)
+    except json.JSONDecodeError:
+        i, j = t.find("["), t.rfind("]")
+        if i < 0 or j <= i:
+            raise
+        raw = json.loads(t[i:j + 1])
     if isinstance(raw, dict):
         raw = raw.get("edit_ops")
     if not isinstance(raw, list):
@@ -372,5 +384,5 @@ def parse_v8_response(text: str) -> EditPlan:
 
 __all__ = ["SCHEMA_VERSION", "EditOp", "EditPlan", "GradePoint", "HslBand", "HSL_BAND_CENTERS",
            "LocalRange", "LocalShape", "parse_mind_response", "parse_v8_response",
-           "ops_to_v8", "ops_to_v8_text", "ops_from_v8", "OP_ORDER",
+           "ops_to_v8", "ops_to_v8_text", "ops_from_v8", "strip_think", "OP_ORDER",
            "quantize_ops", "OpName", "SemTarget", "HslBandName"]
