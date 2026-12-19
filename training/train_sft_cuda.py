@@ -42,7 +42,7 @@ BASE_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 MAX_LEN_DEFAULT = 3072  # locked from exact Qwen3 BPE on final V7 train: p50=2306 p95=2632 max=2921; val max=2879
 LORA_R = 16
 LORA_ALPHA = 32
-LORA_DROPOUT = 0.05
+LORA_DROPOUT = 0.0  # 0 required for Unsloth fast LoRA kernels; also used on liger bench path
 TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 GRAD_CLIP = 1.0
 # Hard-abort ceilings (Phase-2 GPU run rules)
@@ -639,7 +639,7 @@ def train(args) -> None:
             attn_implementation=attn)
     resume = resolve_resume(args.out, fresh=args.fresh)
     backend = resolve_backend(args.backend, torch.cuda.is_available(), args.no_quant)
-    use_liger = False
+    use_liger = bool(getattr(args, "liger", False))
     peft_cfg = None
     model = None
     if backend == "unsloth":
@@ -754,6 +754,7 @@ def main():
                     help="'none' = fp32 both off (CPU tiny-model smoke)")
     ap.add_argument("--backend", default="auto", choices=["auto", "unsloth", "plain"],
                     help="auto = unsloth on CUDA, plain on CPU (tiny smoke); liger fallback if unsloth fails")
+    ap.add_argument("--liger", action="store_true", help="use_liger_kernel=True (plain path bench/full run)")
     ap.add_argument("--per-device-bs", type=int, default=1)
     ap.add_argument("--grad-accum", type=int, default=16)
     ap.add_argument("--smoke-test", action="store_true", help="token-free CPU structural check, no downloads")

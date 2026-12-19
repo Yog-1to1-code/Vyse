@@ -121,7 +121,7 @@ def test_select_precision_turing_is_fp16():
 
 def test_lora_config_explicit_targets():
     c = lora_config_dict()
-    assert c["r"] == 16 and c["lora_alpha"] == 32 and c["lora_dropout"] == 0.05
+    assert c["r"] == 16 and c["lora_alpha"] == 32 and c["lora_dropout"] == 0.0
     assert c["target_modules"] == ["q_proj", "k_proj", "v_proj", "o_proj",
                                    "gate_proj", "up_proj", "down_proj"]
 
