@@ -242,6 +242,8 @@ def test_adapt_training_kwargs_both_eras():
                       "prediction_loss_only": True, "x": 1}
     legacy = adapt_training_kwargs(kw, {"greater_is_best", "evaluation_strategy"})
     assert legacy == {"greater_is_best": False, "evaluation_strategy": "steps", "x": 1}
+    no_gbl = adapt_training_kwargs({"group_by_length": True, "x": 1}, {"x"})
+    assert no_gbl == {"x": 1}  # transformers 5.x dropped group_by_length
     assert kw["greater_is_best"] is False  # input not mutated
 
 

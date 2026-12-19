@@ -143,6 +143,8 @@ def adapt_training_kwargs(kw: dict, param_names) -> dict:
         kw.pop("prediction_loss_only")  # older transformers: eval logits risk noted, accept
     if "use_liger_kernel" in kw and "use_liger_kernel" not in param_names:
         kw.pop("use_liger_kernel")
+    if "group_by_length" in kw and "group_by_length" not in param_names:
+        kw.pop("group_by_length")  # removed in transformers 5.x (length grouping gone)
     return kw
 
 
